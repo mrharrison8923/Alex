@@ -80,7 +80,9 @@ from PyQt5.QtWidgets import (
 
     QMenu, QInputDialog, QMessageBox, QScrollArea, QFrame, QSizePolicy,
 
-    QCalendarWidget, QToolTip, QDateEdit, QTimeEdit, QSystemTrayIcon
+    QCalendarWidget, QToolTip, QDateEdit, QTimeEdit, QSystemTrayIcon,
+
+    QFileDialog
 
 )
 
@@ -93,13 +95,237 @@ from PyQt5.QtGui import (
     QClipboard
 )
 
-from PyQt5.QtCore import Qt, QSettings
+from PyQt5.QtCore import Qt, QSettings, QObject
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
 # --- централізоване логування (один файл + stderr для усього застосунку) ---
 from chat_log import setup_logging, get_logger
 
 log = get_logger("shitchat.app")
+
+
+
+# ============================================================
+
+#  ЧОРНО-ЧЕРВОНА ТЕМА ДЛЯ ВСІХ ВІКОН І СПЛИВАЮЧИХ ПОВІДОМЛЕНЬ
+
+# ============================================================
+
+# Стиль навішується безпосередньо на саме вікно/попап,
+
+# щоб системні стилі не перебивали чорно-червоне оформлення.
+
+POPUP_STYLE = """
+
+    QDialog, QMessageBox, QInputDialog, QFileDialog, QMenu, QToolTip, QWidget {
+
+        background: #0a0000; color: #ff0000;
+
+    }
+
+    QDialog QLabel, QMessageBox QLabel, QInputDialog QLabel,
+
+    QFileDialog QLabel, QMenu QLabel, QToolTip QLabel {
+
+        color: #ff0000; background: transparent;
+
+    }
+
+    QPushButton, QToolButton {
+
+        background: #1a0505; color: #ff0000;
+
+        border: 1px solid #ff0000; border-radius: 6px;
+
+        padding: 6px 14px; font-weight: bold;
+
+    }
+
+    QPushButton:hover, QToolButton:hover {
+
+        background: #ff0000; color: #000000; border: 1px solid #ff0000;
+
+    }
+
+    QPushButton:pressed, QToolButton:pressed {
+
+        background: #000000; color: #ff0000; border: 1px solid #ff0000;
+
+    }
+
+    QPushButton:disabled { background: #330000; color: #771111; border: 1px solid #660000; }
+
+    QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDateEdit, QTimeEdit, QComboBox {
+
+        background: #1a0505; color: #ff0000;
+
+        border: 1px solid #ff0000; border-radius: 6px; padding: 6px;
+
+        selection-background-color: #ff0000; selection-color: #000000;
+
+    }
+
+    QComboBox QAbstractItemView, QAbstractItemView {
+
+        background: #1a0505; color: #ff0000;
+
+        border: 1px solid #ff0000;
+
+        selection-background-color: #ff0000; selection-color: #000000;
+
+    }
+
+    QAbstractItemView::item { padding: 4px; }
+
+    QCheckBox, QRadioButton { color: #ff0000; background: transparent; }
+
+    QCheckBox::indicator, QRadioButton::indicator {
+
+        background: #050000; border: 1px solid #ff0000;
+
+    }
+
+    QCheckBox::indicator:checked { background: #ff0000; border: 1px solid #ff0000; }
+
+    QFrame, QScrollArea, QGroupBox {
+
+        background: #0a0000; color: #ff0000; border: 1px solid #8b0000;
+
+    }
+
+    QGroupBox::title { color: #ff0000; }
+
+    QMenu { background: #0a0000; color: #ff0000; border: 1px solid #ff0000; }
+
+    QMenu::item { background: #0a0000; color: #ff0000; padding: 6px 24px; }
+
+    QMenu::item:selected { background: #ff0000; color: #000000; }
+
+    QMenu::item:pressed { background: #000000; color: #ff0000; }
+
+    QMenu::separator { height: 1px; background: #8b0000; margin: 4px 8px; }
+
+    QToolTip { background: #0a0000; color: #ff0000; border: 1px solid #ff0000; padding: 4px 6px; }
+
+    QHeaderView::section { background: #1a0505; color: #ff0000; border: 1px solid #8b0000; }
+
+    QCalendarWidget { background: #0a0000; color: #ff0000; }
+
+    QCalendarWidget QWidget { background: #0a0000; color: #ff0000; }
+
+    QCalendarWidget QAbstractItemView:enabled {
+
+        background: #1a0505; color: #ff0000;
+
+        selection-background-color: #ff0000; selection-color: #000000;
+
+    }
+
+    QCalendarWidget QToolButton { background: #1a0505; color: #ff0000; border: 1px solid #ff0000; }
+
+    QCalendarWidget QToolButton:hover { background: #ff0000; color: #000000; }
+
+    QScrollBar:vertical { background: #0a0000; width: 12px; }
+
+    QScrollBar:horizontal { background: #0a0000; height: 12px; }
+
+    QScrollBar::handle { background: #8b0000; border: 1px solid #ff0000; }
+
+    QScrollBar::handle:hover { background: #ff0000; }
+
+"""
+
+
+
+# Загальний (application-level) стиль: працює навіть для вікон,
+
+# які створюються статичними методами типу QMessageBox.question().
+
+POPUP_APP_STYLE = """
+
+    QDialog, QMessageBox, QInputDialog, QFileDialog, QMenu, QToolTip,
+
+    QComboBox QAbstractItemView, QCompleter QAbstractItemView {
+
+        background: #0a0000; color: #ff0000;
+
+    }
+
+    QDialog QLabel, QMessageBox QLabel, QInputDialog QLabel,
+
+    QFileDialog QLabel, QMenu QLabel, QToolTip QLabel { color: #ff0000; }
+
+    QMenu::item { background: #0a0000; color: #ff0000; }
+
+    QMenu::item:selected { background: #ff0000; color: #000000; }
+
+    QMenu::item:pressed { background: #000000; color: #ff0000; }
+
+    QToolTip { background: #0a0000; color: #ff0000; border: 1px solid #ff0000; }
+
+    QComboBox QAbstractItemView::item:selected,
+
+    QCompleter QAbstractItemView::item:selected {
+
+        background: #ff0000; color: #000000;
+
+    }
+
+"""
+
+
+
+def _is_popup_widget(widget):
+
+    """Чи треба фарбувати цей віджет як спливаюче вікно."""
+
+    if isinstance(widget, QMainWindow):
+
+        return False
+
+    if isinstance(widget, (QDialog, QMenu, QToolTip, QMessageBox,
+
+                           QInputDialog, QFileDialog)):
+
+        return True
+
+    # Окремі frameless-вікна (наприклад, список завдань) теж є попапами.
+
+    if isinstance(widget, QWidget) and widget.isWindow():
+
+        return True
+
+    return False
+
+
+
+class _PopupThemeFilter(QObject):
+
+    """Гарантує чорно-червоне оформлення кожного вікна і повідомлення."""
+
+    def eventFilter(self, obj, event):
+
+        if event.type() == QEvent.Show and isinstance(obj, QWidget):
+
+            if _is_popup_widget(obj):
+
+                if obj.windowType() == Qt.ToolTip:
+
+                    # QToolTip.showText() створює приватний QTipLabel,
+
+                    # тому стиль під QToolTip тут не спрацює — задаємо напряму.
+
+                    obj.setStyleSheet(
+
+                        "QWidget { background: #0a0000; color: #ff0000;"
+
+                        " border: 1px solid #ff0000; padding: 4px 6px; }")
+
+                else:
+
+                    obj.setStyleSheet(POPUP_STYLE)
+
+        return False
 
 
 
@@ -2565,27 +2791,7 @@ class BlockEditDialog(QDialog):
 
         self.setMinimumWidth(420)
 
-        self.setStyleSheet("""
-
-            QDialog { background: #0a0000; }
-
-            QLabel { color: #ff0000; font-family: 'Courier New'; }
-
-            QLineEdit, QComboBox { background: #1a0505; color: #ff0000;
-
-                border: 2px solid #ff0000; border-radius: 6px; padding: 7px; }
-
-            QComboBox QAbstractItemView { background: #1a0505; color: #ff0000;
-
-                selection-background-color: #ff0000; selection-color: #000; }
-
-            QPushButton { background: #1a0505; color: #ff0000; border: 2px solid #ff0000;
-
-                border-radius: 6px; padding: 8px 16px; font-weight: bold; }
-
-            QPushButton:hover { background: #ff0000; color: #000; }
-
-        """)
+        self.setStyleSheet(POPUP_STYLE)
 
 
 
@@ -4876,7 +5082,7 @@ class SettingsTab(QScrollArea):
 
         box.setStyleSheet(NOTES_STYLE)
 
-        box.setText(f'<div style="font-family: Courier New; font-size: 13px;">'
+        box.setText(f'<div style="font-family: Courier New; font-size: 13px; color: #ff0000;">'
 
                     f'❌ Не вдалося відкрити теку у файловому менеджері:'
 
@@ -5132,31 +5338,7 @@ class SettingsTab(QScrollArea):
 
 
 
-NOTES_STYLE = """
-
-    QDialog { background: #0a0000; }
-
-    QLabel { color: #ff0000; font-family: 'Courier New'; }
-
-    QLineEdit, QTextEdit { background: #1a0505; color: #ff0000;
-
-        border: 2px solid #ff0000; border-radius: 6px; padding: 7px; }
-
-    QListWidget { background: #1a0505; color: #ff0000;
-
-        border: 2px solid #ff0000; border-radius: 6px; }
-
-    QListWidget::item { padding: 6px; border-bottom: 1px solid #330000; }
-
-    QListWidget::item:selected { background: #ff0000; color: #000; }
-
-    QPushButton { background: #1a0505; color: #ff0000;
-
-        border: 2px solid #ff0000; border-radius: 6px; padding: 8px 14px; font-weight: bold; }
-
-    QPushButton:hover { background: #ff0000; color: #000; }
-
-"""
+NOTES_STYLE = POPUP_STYLE
 
 
 
@@ -8571,41 +8753,17 @@ class ListWindow(QWidget):
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
 
-        self.setStyleSheet("""
+        self.setStyleSheet(POPUP_STYLE + """
 
-            QWidget { background: #0a0000; }
+            QLabel { font-family: 'Courier New'; }
 
-            QLabel { color: #ff0000; font-family: 'Courier New'; }
+            QCheckBox { font-family: 'Courier New'; font-size: 13px; spacing: 7px; padding: 3px; }
 
-            QLineEdit { background: #050000; color: #ff0000;
+            QCheckBox::indicator { width: 15px; height: 15px; border-radius: 3px; }
 
-                border: 2px solid #ff0000; border-radius: 6px; padding: 5px; }
+            QScrollArea { border: none; background: #0a0000; }
 
-            QCheckBox { color: #ff0000; font-family: 'Courier New';
-
-                font-size: 13px; spacing: 7px; padding: 3px; }
-
-            QCheckBox::indicator { width: 15px; height: 15px;
-
-                border: 2px solid #ff0000; border-radius: 3px;
-
-                background: #050000; }
-
-            QCheckBox::indicator:checked { background: #ff0000; }
-
-            QScrollArea { border: none; background: #050000; }
-
-            QPushButton { background: #1a0505; color: #ff0000;
-
-                border: 2px solid #ff0000; border-radius: 6px;
-
-                font-weight: bold; padding: 2px; }
-
-            QPushButton:hover { background: #ff0000; color: #000; }
-
-            QPushButton:disabled { background: #330000; color: #660000;
-
-                border-color: #660000; }
+            QPushButton { padding: 2px; }
 
         """)
 
@@ -17499,7 +17657,21 @@ if __name__ == "__main__":
     setup_logging()
     log.info("ШІТ ЧАТ запущено")
 
+    # Нативні файлові діалоги не піддаються QSS, тому використовуємо
+    # Qt-діалог, який фарбується в біло-чорну тему, як і інші попапи.
+    QApplication.setAttribute(Qt.AA_DontUseNativeDialogs, True)
+
     app = QApplication(sys.argv)
+
+    # Чорно-червона тема для всіх вікон і спливаючих повідомлень;
+
+    # головне вікно лишається чорно-червоним завдяки власним стилям.
+
+    app.setStyleSheet(POPUP_APP_STYLE)
+
+    popup_theme = _PopupThemeFilter()
+
+    app.installEventFilter(popup_theme)
 
     # іконка програми всюди: панель задач, Alt+Tab, вікно, трей
     app.setWindowIcon(QIcon(os.path.join(_APP_DIR, "shit-chat-icon.png")))
