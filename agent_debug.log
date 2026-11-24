@@ -1,0 +1,6 @@
+Tue Nov 24 18:07:42 2026 _loop start: model=huihui_ai/qwen3.5-abliterated:4b use_tools=False action_expected=False
+Tue Nov 24 18:07:42 2026 _loop state after check: use_tools=False action_expected=False
+Tue Nov 24 18:07:42 2026 _ask: tools=False msg_count=3
+Tue Nov 24 18:11:28 2026 _loop start: model=huihui_ai/qwen3.5-abliterated:4b use_tools=False action_expected=False
+Tue Nov 24 18:11:28 2026 _loop state after check: use_tools=False action_expected=False
+Tue Nov 24 18:11:28 2026 _ask: tools=False msg_count=5

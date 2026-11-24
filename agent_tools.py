@@ -372,7 +372,8 @@ def run_shell(ctx=None, args=None):
     args = args or {}
     cmd = _s(args.get("command"))
     if not cmd:
-        return "Помилка: не задано command."
+        return ("Помилка: не задано command — файл не створено. "
+                "Передайте команду у параметрі command.")
     if _SHELL_DANGER_RE.search(cmd):
         return ("Відмовлено: команда змінює систему. "
                 "Запитай користувача, чи справді це потрібно.")

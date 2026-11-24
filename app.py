@@ -16566,7 +16566,9 @@ class ShitChatApp(QMainWindow):
 
         self.refresh_chat_display()
 
-        self.speak_reply(answer)
+        # Озвучку плануємо окремою подією головного потоку: відповідь уже
+        # у чаті, а будь-який збій TTS не вплине на її відображення.
+        QTimer.singleShot(0, lambda ans=answer: self._speak_answer_safe(ans))
 
 
 
@@ -16952,53 +16954,86 @@ class ShitChatApp(QMainWindow):
 
 
 
+    def _speak_answer_safe(self, answer):
+
+        """Виклик TTS із головного потоку. Помилки не ламають чат."""
+
+        try:
+
+            self.speak_reply(answer)
+
+        except Exception as exc:
+
+            # Відповідь уже показана в чаті — озвучення лише додаток.
+
+            voice_log("озвучення пропущено: %s" % exc)
+
+            log.warning("не вдалося озвучити відповідь: %s", exc)
+
+
+
     def speak_reply(self, answer):
 
-        """Озвучити відповідь — лише якщо хід прийшов з мікрофона.
+        """Озвучити фінальну відповідь агента, якщо ввімкнено TTS.
 
+        Цей метод викликається тільки для реальної відповіді ШІ після
 
+        завершення AgentWorker, тому службові повідомлення («Думаю…»,
 
-        Нічого не озвучуємо, крім реальної відповіді ШІ: службові
+        нагадування, помилки) до нього не потрапляють. Раніше тут був
 
-        повідомлення («Очікую відповідь…», нагадування, списки,
+        додатковий фільтр `_voice_turn`: для звичайного текстового запиту
 
-        помилки) залишаються текстовими.
+        він завжди був False, і готова відповідь ніколи не озвучувалася.
 
         """
 
-        if not getattr(self, "_voice_turn", False):
+        try:
 
-            return
+            if not getattr(self, "voice_enabled", False):
 
-        self._voice_turn = False
+                return
 
-        if not self.voice_enabled or not hasattr(self, "voice_engine"):
+            engine = getattr(self, "voice_engine", None)
 
-            return
+            if engine is None:
 
-        text = self._speech_text(answer)
+                return
 
-        if not text:
+            # стан ходу більше не блокує фінальну відповідь
+            self._voice_turn = False
 
-            return
+            text = self._speech_text(answer)
 
-        # розбиваємо на абзаци й озвучуємо той, що реально текстовий
+            if not text:
 
-        parts = [p for p in (x.strip() for x in text.split("\n")) if p]
+                return
 
-        parts = [p for p in parts
+            # розбиваємо на абзаци й озвучуємо той, що реально текстовий
 
-                 if not p.startswith(self._SERVICE_PREFIXES)]
+            parts = [p for p in (x.strip() for x in text.split("\n")) if p]
 
-        text = ". ".join(parts) if parts else ""
+            parts = [p for p in parts
 
-        if not text:
+                     if not p.startswith(self._SERVICE_PREFIXES)]
 
-            return
+            text = ". ".join(parts) if parts else ""
 
-        voice_log("озвучую (%d симв.)" % len(text))
+            if not text:
 
-        self.voice_engine.speak(text, voice=self.voice_name)
+                return
+
+            voice_log("озвучую (%d симв.)" % len(text))
+
+            engine.speak(text, voice=self.voice_name)
+
+        except Exception as exc:
+
+            # збій синтезу/відтворення не має ламати відображення відповіді
+
+            voice_log("озвучення пропущено: %s" % exc)
+
+            log.warning("не вдалося озвучити відповідь: %s", exc)
 
 
 
