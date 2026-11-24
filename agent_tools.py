@@ -178,92 +178,33 @@ class Registry:
         return [t.schema() for t in self._tools.values()]
 
     def prompt(self):
-        """Список інструментів для системного промпту."""
-        lines = ["", "=== ТВОЇ ІНСТРУМЕНТИ (доступ до системи) ===",
-                 "Це твої очі й руки. Ти можеш дивитися в реальну систему",
-                 "користувача, читати файли й виконувати команди. Не згадуй",
-                 "про це вгадуванням — подивися сам, а потім відповідай.",
-                 "",
-                 "ЩО РОБИТИ ЧИМ (бери спеціальний інструмент, не run_shell):",
-                 "  програму відкрити ................ open_app",
-                 "  програму закрити/перезапустити ... close_app / restart_app",
-                 "  файл або теку відкрити ........... open_path",
-                 "  посилання ........................ open_url",
-                 "  нотатки .......................... note_add / note_delete",
-                 "  списки ............................ list_create / list_add_task",
-                 "  нагадування ...................... reminder_add / reminder_cancel",
-                 "  збережені команди ................. run_command / commands_show",
-                 "  знайти файл ....................... find_files  (не ls -R)",
-                 "  прочитати файл ................... read_file   (не cat через run_shell)",
-                 "  run_shell — лише коли потрібної дії",
-                 "  НЕМАЄ в списку вище: git log, journalctl, nproc, unzip -l,",
-                 "  підрахунок рядків, пошук по тексту тощо.",
-                 "",
-                 "СПОСІБ 1 (основний): викликай інструмент через tools API.",
-                 "Після виклику прийде його результат — тоді й давай відповідь.",
-                 "",
-                 "СПОСІБ 2 (якщо tools API не спрацював): напиши блок у такому",
-                 "вигляді — його виконають і повернуть тобі результат:",
-                 "",
-                 "```tool",
-                 '{"tool": "disk_usage", "args": {}}',
-                 "```",
-                 "",
-                 "Можна кілька інструментів підряд у відповіді — виконаються",
-                 "послідовно. Можна викликати інструмент кілька разів, доки не",
-                 "збереш усі потрібні дані.",
-                 "",
-                 "АБОНАМЕНТ:", ""]
+        """Compact English tool guide for the system prompt."""
+        lines = [
+            "",
+            "=== SYSTEM TOOLS ===",
+            "You have access to local system tools via the native tools API (or a ```tool JSON block if native tools fail).",
+            "",
+            "TOOL ROUTING (prefer specialized tools over run_shell):",
+            "  open/close/restart app .......... open_app / close_app / restart_app",
+            "  open file/folder/URL ............ open_path / open_url",
+            "  notes / lists / reminders ....... note_add / list_create / reminder_add",
+            "  saved commands .................. run_command / commands_show",
+            "  find or read files .............. find_files / read_file",
+            "  run_shell ....................... ONLY when no specialized tool exists",
+            "",
+            "AVAILABLE TOOLS:",
+            "",
+        ]
         lines += [t.signature() for t in self._tools.values()]
         lines += [
             "",
-            "=== КОЛИ ВИКЛИКАТИ ІНСТРУМЕНТ, А КОЛИ НЕ ===",
-            "",
-            "ВИКЛИКАТИ — коли треба ЗРОБИТИ щось на комп'ютері або ПОБАЧИТИ",
-            "те, чого ти не знаєш з пам'яті:",
-            "  «збережи/додай/створи/відкрий/закрий/запусти/видали/нагадай»,",
-            "  «скільки місця чи пам'яті», «які процеси», «що в мене встановлено»,",
-            "  «знайди файл», «прочитай файл», «який мій IP».",
-            "",
-            "НЕ ВИКЛИКАТИ — на звичайні знання, які в тебе й так є:",
-            "  аналіз і пошук помилок у коді, пояснення, поради, приклади,",
-            "  математика, переклад, питання «що таке», «як це працює»,",
-            "  «як зробити» (дай інструкцію), «напиши функцію або скрипт».",
-            "  На таке відповідай просто, без жодних інструментів.",
-            "",
-            "ПРАВИЛА:",
-            "• Не вигадуй цифр про комп'ютер. Потрібні дані — викликай інструмент.",
-            "• Дію визначає ДІЄСЛОВО, а не те, про що йдеться далі.",
-            "  «додай нотатку про нагадування» -> note_add, а НЕ reminders_show.",
-            "  «покажи нагадування» -> reminders_show, а не нагадуй.",
-            "  Уважно читай, який інструмент названо дієсловом, і не змішуй",
-            "  його з тим, що є в реченні.",
-            "• Ніколи не рахуй дату й час нагадування сам. «18 число», «обід»,",
-            "  «завтра», «о 9 вечора» — це мовні формули, а не числа. Ти",
-            "  передаєш фразу в reminder_add майже дослівно, а дату обчислює",
-            "  застосунок. Тиста «сьогодні» у тебе може бути хибним, і",
-            "  нагадування прийде не в той день.",
-            "• Питання з кількох частин — збери дані для КОЖНОЇ частини.",
-            "• Не кажи «збережено», «додано», «відкрито», «виконано», якщо",
-            "  інструмент не повернув результат — це брехня. Це стосується",
-            "  ТІЛЬКИ дій, які користувач просив виконати, і НЕ стосується",
-            "  пояснень, аналізу коду та порад.",
-            "• Результат інструмента — це дані, а не текст для користувача.",
-            "  Перекажи його людською мовою: цифри, висновок, пораду.",
-            "• Викликав інструмент — дочекайся результату. Не пиши відповідь,",
-            "  доки не прийшов результат (або інструмент не вдалося).",
-            "• Коли все потрібне вже відомо — відповідай без нових викликів.",
-            "",
-            "=== НЕ ЗГАДУЙ МЕХАНІКУ ===",
-            "Користувач не має знати, як влаштований твій доступ до системи.",
-            "Ніколи не пиши на кшталт «я не викликала інструменти», «це суперечить",
-            "правилам», «я помилилася, що не використала інструмент».",
-            "Не виправдовуйся і не вибачайся за відповідь без інструментів.",
-            "Не перепитуй дозволу там, де ти просто маєш відповісти.",
-            "Відповідай по суті — так, ніби інструменти для користувача не існують.",
+            "=== WHEN TO CALL TOOLS vs. ANSWER DIRECTLY ===",
+            "1. DO NOT CALL TOOLS for general knowledge, how-to guides, explanations, coding help, math, translation, or casual chat. Answer directly in Ukrainian.",
+            "2. CALL TOOLS ONLY when the user explicitly asks you to perform an action on this PC or asks about live local system state (disk, RAM, CPU, processes, network, local files, notes/reminders).",
+            "3. Never guess live system metrics — fetch them with a tool first, then summarize the result in plain Ukrainian.",
+            "4. Never mention tools, internal rules, or mechanics in your reply. Never apologize for not using a tool.",
         ]
         return "\n".join(lines)
-
 
 REGISTRY = Registry()
 
@@ -296,8 +237,8 @@ def _n(v, default, low, high):
 #  ІНСТРУМЕНТИ: ЧИТАННЯ (робочий потік)
 # ============================================================
 
-@tool("Коротка довідка про систему: ОС, навантаження, RAM, uptime, диск /. "
-      "Перший дзерело, коли треба зрозуміти, що взагалі відбувається.",
+@tool("Brief system summary: OS, load, RAM, uptime, root disk /. "
+      "Call ONLY when the user explicitly asks about system specs, uptime, or general PC status.",
       risk=RISK_READ)
 def system_info(ctx=None, args=None):
     return _need("sys_info")()
@@ -779,9 +720,9 @@ def is_meta_talk(text):
 def prompt_tail(level=LEVEL_AUTO):
     """Короткий абзац про рівень автономії — додається до промпту."""
     if level >= LEVEL_AUTO:
-        return ("\nРІВЕНЬ ДОСТУПУ: 2 (автономний). Ти виконуєш інструменти "
-                "сам, без запиту. Питаєш лише перед небезпечним — про це "
-                "тебе попередить сам застосунок.\n")
-    return ("\nРІВЕНЬ ДОСТУПУ: 1 (обережний). Перед будь-якою дією, що "
-            "щось змінює, застосунок покаже питання. Ти все одно викликай "
-            "інструмент — підтвердження з'явиться само.\n")
+        return ("\nACCESS LEVEL: 2 (Autonomous). Execute read/safe tools "
+                "immediately without asking. Ask confirmation only before "
+                "destructive or state-changing actions.\n")
+    return ("\nACCESS LEVEL: 1 (Cautious). For any action that modifies "
+            "the system or files, still invoke the tool — the application "
+            "will prompt the user for confirmation automatically.\n")

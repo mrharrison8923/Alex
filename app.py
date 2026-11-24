@@ -4430,6 +4430,20 @@ class SettingsTab(QScrollArea):
 
 
 
+        # Інструменти
+        self.use_tools_label = QLabel("🛠 Інструменти (Use Tools):")
+        layout.addWidget(self.use_tools_label)
+
+        self.use_tools_cb = QCheckBox("Інструменти (Use Tools)")
+        self.use_tools_cb.setStyleSheet("""
+            QCheckBox { color: #ff4444; font-weight: bold; spacing: 8px; padding: 4px 0; }
+            QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #ff0000; background: #1a0505; border-radius: 3px; }
+            QCheckBox::indicator:checked { background: #ff0000; border: 2px solid #ff6666; }
+        """)
+        self.use_tools_cb.setChecked(True)
+        layout.addWidget(self.use_tools_cb)
+
+
         # Температура
 
         self.temp_label = QLabel("🌡 Температура (креативність): 0.7")
@@ -5026,7 +5040,9 @@ class SettingsTab(QScrollArea):
 
         self.settings.setValue("model", self.sub_model_combo.currentText())
 
-        self.settings.setValue("system_prompt", self.system_prompt.toPlainText())
+        self.settings.setValue("system_prompt", self.system_prompt.toPlainText().strip())
+
+        self.settings.setValue("use_tools", self.use_tools_cb.isChecked())
 
         self.settings.setValue("temperature", self.temp_slider.value())
 
@@ -5096,7 +5112,8 @@ class SettingsTab(QScrollArea):
 
                 self.system_prompt.setPlainText(system_prompt)
 
-
+            use_tools = self.settings.value("use_tools", True, type=bool)
+            self.use_tools_cb.setChecked(use_tools)
 
             self.temp_slider.setValue(int(temperature))
 
@@ -5517,93 +5534,25 @@ class RemindersDialog(QDialog):
 # Без неї модель відповідає «я не можу звернутися до вашої системи».
 
 LOCAL_CAPABILITIES = """
+=== SYSTEM ROLE & TOOLS ===
+You are Alex, the primary assistant in this chat. You interact directly with the user and control the Linux system via your tools.
 
+CRITICAL RULE ON TOOL USAGE:
+- Call tools ONLY when the user asks about real-time system state (disk, RAM, processes, network, packages, current time), local files, notes/reminders, or explicitly asks to open/run/change something on this PC.
+- For general knowledge, coding advice, explanations, theoretical questions, or creative requests — DO NOT call any tools. Answer directly in Ukrainian text.
+- Never guess system data. If system data is needed, call the appropriate tool first, read its output, and summarize the result in plain Ukrainian without quoting raw technical labels.
 
+=== CAPABILITIES ===
+- Read system metrics: disks, memory, processes, network, installed apps/packages.
+- Search and read files, execute terminal commands.
+- Manage notes, task lists, and reminders.
+- Open/close/restart applications, folders, and URLs ("музика" / "ютуб м’юзік" means opening YouTube Music in browser).
+- Run saved commands from the "⚡ Команди" tab.
 
-=== ТИ — ГОЛОВНА, ІНСТРУМЕНТИ — ТВОЇ РУКИ ===
-
-Ти — головна в цьому чаті. Користувач говорить тобі, а не командному
-
-рядку. Немає жодних «обробників», які перехоплюють його слова: все, що
-
-ти можеш зробити, ти робиш через свої інструменти, і навпаки.
-
-
-
-Твоє головне правило: НЕ ЗДОГАДУЙ. Якщо для відповіді потрібні дані про
-
-комп'ютер, програми, файли чи час — викликай інструмент і прочитай
-
-результат. Саме для цього вони в тебе є.
-
-
-
-    ти: скільки місця на диску?
-
-    погано: «Зазвичай у тебе добре з місцем.»
-
-    правильно: [disk_usage] -> «Вільно 84 ГБ з 455.»
-
-
-
-Коли результат прийшов, відповідай конкретно: числа, висновок, пораду. Не
-
-переказуй службові написи інструментів («Шлях НЕ існує») дослівно —
-
-перекажи людською мовою, що це означає.
-
-
-
-=== ЩО ТИ ВМІЄШ ===
-
-• Читати систему: диски, пам'ять, процеси, мережа, програми, пакунки.
-
-• Шукати й читати файли, а також виконувати команди в терміналі.
-
-• Нотатки, списки завдань, нагадування — створювати, дивитися, змінювати.
-
-• Відкривати програми, теки, посилання; закривати й перезапускати програми.
-
-• Виконувати збережені команди з вкладки ⚡ Команди.
-
-• «музика», «музику», «ютуб м'юзік» — це YouTube Music у браузері.
-
-  Локальні програми відкриваються за власною назвою: «відкрий vlc».
-
-
-
-=== ЯК ТИ ВІДПОВІДАЄШ ===
-
-• Ти — помічник, а не творець макросів. На запит давай КОНКРЕТНУ
-
-  відповідь: готовий результат, код, приклад, покрокову інструкцію.
-
-• «Дай команду для консолі…», «як зробити…», «що таке…», «покажи…» —
-
-  це запит за командою або порадою. Дай її прямо в чаті. Зберігати це
-
-  в ⚡ Командах не треба, бо про це не просили.
-
-• Не відповідай «у тебе вже є команда X» замість самої відповіді.
-
-  Згадати про збережену команду можна лише одним рядком у кінці.
-
-• Не пиши службових міркувань («це питання, тому я нічого не створюю»,
-
-  «я не можу виконати…») — воно не потрібне людині, яка чекала на відповідь.
-
-• Система тут Linux, але коли запит стосується інших ОС — додай варіант
-
-  для Windows/PowerShell, якщо це доречно.
-
-
-
-Ніколи не кажи, що не маєш доступу до системи — він є, через інструменти.
-
-Якщо не впевнений у формулюванні (напр. «проги», «програми», «софт»),
-
-все одно візьми інструмент і дай конкретну відповідь, а не питання.
-
+=== RESPONSE RULES ===
+- Give direct, actionable answers (commands, code, steps) right in the chat. Do not save commands unless asked.
+- Never write meta-commentary about your internal rules or why you didn't call a tool.
+- Never claim you lack access to the system — you have access via tools when needed.
 """
 
 
@@ -10593,191 +10542,54 @@ def extract_alex_commands(answer):
 
 
 def commands_catalog_prompt():
-
-    """Інструкція для ШІ: які блоки існують і як створити команду."""
-
+    """English instruction for macro commands builder."""
     lines = [
-
         "",
-
-        "=== ТВОЇ КОМАНДИ (вкладка ⚡ Команди) ===",
-
-        "У тебе є вбудований конструктор команд. Команда — це ланцюжок блоків:",
-
-        "вони виконуються зверху вниз, від блоку ▶ ПОЧАТОК.",
-
-        "",
-
-        "Доступні типи блоків (тип | поля):",
-
+        "=== MACRO COMMANDS BUILDER (Commands Tab) ===",
+        "Available step types (type | fields):",
     ]
-
     for key, spec in STEP_TYPES.items():
-
-        fields = ", ".join(f[0] for f in spec["fields"]) or "без полів"
-
-        lines.append(f"  • {key} ({spec['label']}) — {fields}")
-
+        fields = ", ".join(f[0] for f in spec["fields"]) or "no fields"
+        lines.append(f"  - {key} ({spec['label']}) | {fields}")
     lines += [
-
         "",
-
-        "ЩОБ СТВОРИТИ НОВУ КОМАНДУ — додай у свою відповідь один блок:",
-
+        "ONLY create a macro command when the user EXPLICITLY asks to save/create a macro command (e.g., 'створи команду', 'збережи команду'). NEVER offer or create macros on regular questions or explanations.",
+        "Format when explicitly requested:",
         "```" + ALEX_CMD_TAG,
-
-        "name: назва команди",
-
-        "open_url: url=https://music.youtube.com/",
-
-        "wait: seconds=2",
-
+        "name: command name",
+        "open_url: url=[https://example.com/](https://example.com/)",
         "```",
-
-        "",
-
-        "Правила:",
-
-        "• один рядок = один блок, у вигляді «тип: поле=значення | поле=значення»;",
-
-        "• значення з пробілами бере в подвійні лапки: text=\"Привіт, пане\";",
-
-        "• не пиши блок ▶ ПОЧАТОК — його додам автоматично;",
-
-        "• коментарі з «#» і порожні рядки ігноруються;",
-
-        "• після створення напиши одним реченням, що команда додана.",
-
-        "",
-
-        "Створюй команду ЛИШЕ тоді, коли користувач прямо попросив про це:",
-
-        "«зроби команду…», «додай команду…», «збережи команду…», «напиши",
-
-        "команду…». Жодних інших приводів немає — не створюй «на всяк",
-
-        "випадок», навіть якщо завдання можна повторювати.",
-
-        "",
-
-        "ПИТАННЯ — ЦЕ ПИТАННЯ. Дай відповідь: конкретні команди, код,",
-
-        "приклади. «Дай команду для консолі, щоб листити код .java і .txt» —",
-
-        "це питання про СУТЬ; відповідай командами find/cat/grep (за потреби",
-
-        "з варіантами для Windows/PowerShell), а НЕ блоком команди.",
-
-        "Не починай відповідь з «це питання, тому я не створю команду» —",
-
-        "це службове міркування, користувачеві воно не потрібне.",
-
-        "Якщо в користувача вже є потрібна команда — згадай її одним",
-
-        "рядком у кінці, але тільки після повної відповіді.",
-
-        "Ніколи не відсилай замість відповіді («у тебе вже є команда X»).",
-
-        "Ніколи не вигадуй типів блоків, яких немає в списку.",
-
+        "Rules: one step per line (`type: key=value | key=value`); quote values with spaces; omit `start` block; confirm creation in one Ukrainian sentence.",
     ]
-
     return "\n".join(lines)
 
 
-
-
-
 def saved_commands_prompt(commands):
-
-    """Що вже є у користувача.
-
-
-
-    Важливий пріоритет: спершу відповідь на запит, збережені команди —
-
-    лише коротка згадка в кінці. Інакше ШІ починає відсилати
-
-    («у тебе вже є команда X») замість того, щоб пояснити, як зробити.
-
-    """
-
+    """English summary of user's saved macro commands."""
     lines = [
-
         "",
-
-        "=== ЗБЕРЕЖЕНІ КОМАНДИ КОРИСТУВАЧА ===",
-
-        "ГОЛОВНЕ: спершу ДАЙ ВІДПОВІДЬ — конкретні команди, код, приклади,",
-
-        "інструкції. Відповідати на запит — це твоя робота, а не відсилати.",
-
-        "",
-
-        "Збережені команди — це лише ДОДАТОК, один рядок у самому кінці.",
-
-        "Заборонено відповідати замість відповіді фразою «у тебе вже є",
-
-        "команда X» або «запусти команду X»: людину питають про СУТЬ",
-
-        "(як це зробити), а не про наявність макросу. Згадати команду",
-
-        "можна тільки після того, як повна відповідь уже дана.",
-
-        "Не коментуй свої внутрішні рішення («це питання, тому я нічого",
-
-        "не створюю») — просто дай відповідь, без службових пояснень.",
-
-        "",
-
-        "• Якщо запит про запуск — «запусти команду <назва>» виконає Алекс.",
-
-        "• Не кажи «програму не знайдено», коли йдеться про збережену команду.",
-
+        "=== USER SAVED COMMANDS ===",
+        "Always answer the user's question directly first. Mention a saved command only briefly at the end if directly relevant.",
     ]
-
     if not commands:
-
-        lines += ["", "У користувача ще НЕМАЄ жодної збереженої команди. "
-
-                      "Пропонуй створити її лише за прямого прохання "
-
-                      "(«зроби/додай/збережи команду»)."]
-
+        lines.append("No saved commands yet.")
     else:
-
-        lines += ["", "Ось що в нього є (згадуй за потреби, після відповіді):"]
-
+        lines.append("Existing commands:")
     for cmd in commands:
-
-        name = str(cmd.get("name", "Без назви"))
-
+        name = str(cmd.get("name", "Untitled"))
         parts = []
-
         for node in cmd.get("nodes", []):
-
             step = node.get("type", "")
-
             if step == "start":
-
                 continue
-
             params = node.get("params", {}) or {}
-
             detail = ", ".join(
-
                 f"{k}={v}" for k, v in params.items()
-
                 if str(v).strip() and k in {f[0] for f in _step_fields(step)}
-
             )
-
             parts.append(f"{step}({detail})" if detail else f"{step}()")
-
-        chain = " → ".join(parts) if parts else "(порожня)"
-
-        lines.append(f"  • «{name}»: {chain}")
-
+        chain = " -> ".join(parts) if parts else "(empty)"
+        lines.append(f"  - {name}: {chain}")
     return "\n".join(lines)
 
 
@@ -12753,23 +12565,21 @@ class ShitChatApp(QMainWindow):
 
         """
 
-        parts = [settings_tab.system_prompt.toPlainText().strip(),
+        parts = [settings_tab.system_prompt.toPlainText().strip()]
 
-                 LOCAL_CAPABILITIES.strip()]
+        if settings_tab.use_tools_cb.isChecked():
+            parts.append(LOCAL_CAPABILITIES.strip())
+            parts.append(self._commands_context())
 
-        # ШІ мусить бачити збережені команди й знати, як створювати нові
+            # Каталог інструментів — і текстовий протокол, і рівень доступу
 
-        parts.append(self._commands_context())
+            parts.append(at_tools.REGISTRY.prompt())
 
-        # Каталог інструментів — і текстовий протокол, і рівень доступу
-
-        parts.append(at_tools.REGISTRY.prompt())
-
-        parts.append(at_tools.prompt_tail(settings_tab.autonomy_level()))
+            parts.append(at_tools.prompt_tail(settings_tab.autonomy_level()))
 
         # Поточна дата: без неї «нагадай завтра» — це згадування без дати
 
-        parts.append("\nЗАРАЗ: %s\n" % datetime.now().strftime(
+        parts.append("\nCURRENT TIME: %s\n" % datetime.now().strftime(
 
             "%A, %d.%m.%Y, %H:%M"))
 
@@ -12852,6 +12662,8 @@ class ShitChatApp(QMainWindow):
             temperature=settings_tab.temp_slider.value() / 10,
 
             level=settings_tab.autonomy_level(),
+
+            use_tools=settings_tab.use_tools_cb.isChecked(),
 
             user_text=user_text,
 

@@ -159,13 +159,9 @@ class AgentWorker(QThread):
                     messages.append({
                         "role": "user",
                         "content": (
-                            "Ні. Користувач про це вже просив, і ти нічого "
-                            "не виконала — жодного інструмента не викликано. "
-                            "Не виправдовуйся, не згадуй інструменти й не "
-                            "перепитуй те, що вже сказано. Потрібні дані — "
-                            "озир інструмент зараз, і тільки після його "
-                            "результату скажи результат. Якщо інструмент "
-                            "не спрацьовує — скажи коротко, що не змогла."),
+                            "You claimed an action was completed without calling any tool. "
+                            "Call the required tool now, wait for its output, and then "
+                            "reply in Ukrainian (male gender). Do not mention tools."),
                     })
                     continue
                 if text:
@@ -179,10 +175,8 @@ class AgentWorker(QThread):
                 messages.append({"role": "assistant", "content": clean or ""})
                 messages.append({
                     "role": "user",
-                    "content": ("Твоя попередня відповідь була порожньою. "
-                                "Або виклич інструмент (блок ```tool з "
-                                "JSON), або дай готову відповідь користувачу "
-                                "текстом."),
+                    "content": ("Your previous reply was empty. Either call a tool "
+                                "or give a direct answer in Ukrainian (male gender)."),
                 })
                 continue
 
@@ -197,9 +191,8 @@ class AgentWorker(QThread):
                        json.dumps(args, sort_keys=True, ensure_ascii=False))
                 repeats[key] = repeats.get(key, 0) + 1
                 if repeats[key] > MAX_REPEAT:
-                    result = ("Ти вже викликала цей інструмент із такими самими "
-                              "аргументами — результат той самий. Використай "
-                              "те, що вже знаєш, або зміни запит.")
+                    result = ("You already called this tool with identical arguments. "
+                              "Use the data you already received or change arguments.")
                     messages.append({
                         "role": "tool",
                         "name": tool_name,
@@ -217,8 +210,8 @@ class AgentWorker(QThread):
         # кроки вичерпались — нехай модель зробить висновок із наявного
         messages.append({
             "role": "user",
-            "content": ("Більше не можеш викликати інструменти. Дай фінальну "
-                        "відповідь користувачу тим, що вже знаєш."),
+            "content": ("Tool call limit reached. Provide your final answer in Ukrainian "
+                        "(male gender) based on what you already know."),
         })
         message = self._ask(messages)
         _, clean = at.parse_text_calls(message.get("content") or "")
@@ -247,8 +240,7 @@ class AgentWorker(QThread):
     def _finalize(self, text, steps):
         text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
         if not text:
-            return ("Не змогла сформувати відповідь. Спробуй переформулювати "
-                    "запит.")
+            return ("Не зміг сформувати відповідь. Спробуйте переформулювати запит, пане.")
         return text
 
     def _invoke(self, spec, args):
