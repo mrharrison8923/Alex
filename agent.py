@@ -25,6 +25,7 @@
 """
 
 import json
+import os
 import re
 import threading
 import urllib.request
@@ -36,6 +37,22 @@ from chat_log import get_logger
 import agent_tools as at
 
 log = get_logger(__name__)
+
+DEBUG_LOG = "/home/mrharrison/shit-chat-gui/agent_debug.log"
+
+
+def _reset_debug_log():
+    """На старті програми видалити старий лог і створити новий, порожній."""
+    try:
+        if os.path.exists(DEBUG_LOG):
+            os.remove(DEBUG_LOG)
+        with open(DEBUG_LOG, "a"):
+            pass
+    except OSError:
+        pass
+
+
+_reset_debug_log()
 
 # Більше шести кроків — модель зациклилася; краще відповісти, ніж крутитися
 MAX_STEPS = 6
@@ -53,12 +70,13 @@ MAX_REPEAT = 2
 # право відповісти без них. Тому перевірка дивиться ще й на те, чи просили
 # користувач щось СДЕЛАТИ.
 _ACTION_CLAIM_RE = re.compile(
-    r"(збережен(о|а|и|і)\w*|зберегл\w*|дода(в|л|н|и|а|й|е)|додано|"
+    r"(збережен(о|а|и|і)\w*|зберегл\w*|записан(о|а|и|і)\w*|"
+    r"дода(в|л|н|и|а|й|е)|додано|"
     r"створен(о|а|і|ий)\w*|створив|створила|запущен(о|ий)\w*|"
     r"запусти(в|ла|ли)|закри(в|ла|ли|то)|відкри(в|ла|ли|то)\w*|"
     r"видален(о|а|і)\w*|видал(в|и|а)\w*|позначен(о|а|ий)\w*|"
     r"викона(в|ла|но|ли)\w*|встанови(в|ла|ли)|нагада(в|ла|но)\w*|"
-    r"постави(в|ла|ли)|підтверджено|готово)",
+    r"постави(в|ла|ли)|підтверджено)",
     re.I)
 
 # Слова, за якими видно, що користувач просить ДІЮ, а не думку.
@@ -109,11 +127,12 @@ class AgentWorker(QThread):
 
     def __init__(self, model, messages, temperature=0.7, level=None,
                  use_tools=True, max_steps=MAX_STEPS, user_text="",
-                 parent=None):
+                 parent=None, clean_system_prompt=None):
         super().__init__(parent)
         self.model = model
         self.messages = messages
         self.temperature = temperature
+        self.clean_system_prompt = clean_system_prompt
         self.level = at.LEVEL_AUTO if level is None else int(level)
         self.use_tools = use_tools
         self.max_steps = max_steps
@@ -122,6 +141,16 @@ class AgentWorker(QThread):
         # Чи просили користувач щось зробити. «Що не так з кодом?» — ні,
         # і тоді відповідь без інструментів — правильна, а не вигадка.
         self.action_expected = bool(_ACTION_REQUEST_RE.search(self.user_text))
+
+    # ---------------------------------------------------------------
+    def _dbg(self, msg):
+        """Безпечний запис у лог: помилка не повинна ламати агента."""
+        try:
+            import time
+            with open(DEBUG_LOG, "a") as f:
+                f.write("%s %s\n" % (time.ctime(), msg))
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------
     def run(self):
@@ -134,7 +163,19 @@ class AgentWorker(QThread):
     # ---------------------------------------------------------------
     def _loop(self):
         """Крок за кроком: запит -> інструменти -> запит -> відповідь."""
+        self._dbg("_loop start: model=%s use_tools=%s action_expected=%s"
+                  % (self.model, self.use_tools, self.action_expected))
         messages = list(self.messages)
+        if self.clean_system_prompt:
+            if not messages or messages[0].get("role") != "system":
+                messages.insert(0, {"role": "system", "content": self.clean_system_prompt})
+        # Правило вимкнення інструментів головніше за зовнішні налаштування
+        # і за use_tools, яке app.py передав у __init__: інструменти лишаються
+        # вимкненими, поки користувач їх явно не попросив.
+        self.use_tools = bool(self._wants_tools())
+        self.action_expected = bool(self.use_tools and _ACTION_REQUEST_RE.search(self.user_text))
+        self._dbg("_loop state after check: use_tools=%s action_expected=%s"
+                  % (self.use_tools, self.action_expected))
         repeats = {}
         empties = 0
         nudges = 0
@@ -154,7 +195,33 @@ class AgentWorker(QThread):
                 if text and self._needs_action_check(text):
                     nudges += 1
                     if nudges > 2:
-                        return self._finalize(text, step)
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "No tool was called, so the action was NOT performed. "
+                                "State honestly in Ukrainian (male gender) that the "
+                                "action could not be executed because no tool call "
+                                "occurred. Do not claim any file or command was "
+                                "created, saved, opened, or run."),
+                        })
+                        fallback_msg = self._post({
+                            "model": self.model,
+                            "messages": messages,
+                            "stream": False,
+                            "think": False,
+                            "keep_alive": "1m",
+                            "options": {
+                                "temperature": min(self.temperature, 0.3),
+                                "num_ctx": 12288,
+                                "repeat_penalty": 1.15,
+                                "top_p": 0.9,
+                            },
+                        })
+                        _, fb_clean = at.parse_text_calls(
+                            fallback_msg.get("content") or "")
+                        return self._finalize(
+                            fb_clean or fallback_msg.get("content") or "", step)
                     messages.append({"role": "assistant", "content": text})
                     messages.append({
                         "role": "user",
@@ -175,8 +242,10 @@ class AgentWorker(QThread):
                 messages.append({"role": "assistant", "content": clean or ""})
                 messages.append({
                     "role": "user",
-                    "content": ("Your previous reply was empty. Either call a tool "
-                                "or give a direct answer in Ukrainian (male gender)."),
+                    "content": ("Твоя попередня відповідь була порожньою. "
+                                "Або виклич інструмент (блок ```tool з "
+                                "JSON), або дай готову відповідь користувачу "
+                                "текстом."),
                 })
                 continue
 
@@ -191,8 +260,9 @@ class AgentWorker(QThread):
                        json.dumps(args, sort_keys=True, ensure_ascii=False))
                 repeats[key] = repeats.get(key, 0) + 1
                 if repeats[key] > MAX_REPEAT:
-                    result = ("You already called this tool with identical arguments. "
-                              "Use the data you already received or change arguments.")
+                    result = ("Ти вже викликала цей інструмент із такими самими "
+                              "аргументами — результат той самий. Використай "
+                              "те, що вже знаєш, або зміни запит.")
                     messages.append({
                         "role": "tool",
                         "name": tool_name,
@@ -208,10 +278,11 @@ class AgentWorker(QThread):
                 })
 
         # кроки вичерпались — нехай модель зробить висновок із наявного
+        self._dbg("_loop end: final_step=%s" % step)
         messages.append({
             "role": "user",
-            "content": ("Tool call limit reached. Provide your final answer in Ukrainian "
-                        "(male gender) based on what you already know."),
+            "content": ("Більше не можеш викликати інструменти. Дай фінальну "
+                        "відповідь користувачу тим, що вже знаєш."),
         })
         message = self._ask(messages)
         _, clean = at.parse_text_calls(message.get("content") or "")
@@ -225,23 +296,38 @@ class AgentWorker(QThread):
 
         * користувач справді просив щось ЗРОБИТИ — на питання «що не так
           з цим кодом» жоден інструмент не потрібний, і вимагати його
-          буде плутаниною, а не безпекою;
-        * жодного інструмента не викликано.
+          буде плутаниною, а не безпеку;
+        * жодного інструменту не викликано.
 
         Тригером є або обіцянка дії («збережено», «відкрито»), або розмова
         про механіку («інструменти ще не викликав»). Обидва знічують
         результат: перше — брехня, друге відводить розмову на крок назад
         замість виконаного прохання.
         """
-        if not self.action_expected or self.calls_made:
+        if not self.action_expected or self.calls_made or not self.use_tools:
             return False
         return bool(_ACTION_CLAIM_RE.search(text)) or at.is_meta_talk(text)
 
     def _finalize(self, text, steps):
         text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
         if not text:
-            return ("Не зміг сформувати відповідь. Спробуйте переформулювати запит, пане.")
+            return ("Не змогла сформувати відповідь. Спробуй переформулювати "
+                    "запит.")
         return text
+
+    # Явні ознаки того, що користувач просить інструмент або системну дію.
+    # Без них агент відповідає текстом і не викликає жодного інструмента.
+    _TOOL_HINT_RE = re.compile(
+        r"(інструмент\w*|тул\w*|tools?\b|"
+        r"створи\s+(папку|файл)|запиши\s+у\s+файл|"
+        r"запусти\w*|відкрий\w*|закрий\w*|перезапусти\w*|"
+        r"перевір\w*\s+диск|процеси|мереж\w*|пам'?ят\w*|"
+        r"команду|shell)",
+        re.I)
+
+    def _wants_tools(self) -> bool:
+        """Інструменти увімкнені, лише якщо користувач їх явно попросив."""
+        return bool(self._TOOL_HINT_RE.search(self.user_text or ""))
 
     def _invoke(self, spec, args):
         """Виконати один виклик і повернути його результат текстом."""
@@ -308,6 +394,8 @@ class AgentWorker(QThread):
         }
         if self.use_tools:
             payload["tools"] = at.REGISTRY.native_schema()
+        self._dbg("_ask: tools=%s msg_count=%d"
+                  % ("tools" in payload, len(messages)))
 
         try:
             return self._post(payload)

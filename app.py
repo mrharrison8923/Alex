@@ -4430,19 +4430,6 @@ class SettingsTab(QScrollArea):
 
 
 
-        # Інструменти
-        self.use_tools_label = QLabel("🛠 Інструменти (Use Tools):")
-        layout.addWidget(self.use_tools_label)
-
-        self.use_tools_cb = QCheckBox("Інструменти (Use Tools)")
-        self.use_tools_cb.setStyleSheet("""
-            QCheckBox { color: #ff4444; font-weight: bold; spacing: 8px; padding: 4px 0; }
-            QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #ff0000; background: #1a0505; border-radius: 3px; }
-            QCheckBox::indicator:checked { background: #ff0000; border: 2px solid #ff6666; }
-        """)
-        self.use_tools_cb.setChecked(True)
-        layout.addWidget(self.use_tools_cb)
-
 
         # Температура
 
@@ -5042,8 +5029,6 @@ class SettingsTab(QScrollArea):
 
         self.settings.setValue("system_prompt", self.system_prompt.toPlainText().strip())
 
-        self.settings.setValue("use_tools", self.use_tools_cb.isChecked())
-
         self.settings.setValue("temperature", self.temp_slider.value())
 
         self.settings.setValue("autonomy", self.autonomy_combo.currentData())
@@ -5082,7 +5067,7 @@ class SettingsTab(QScrollArea):
 
             model = self.settings.value("model", "")
 
-            system_prompt = self.settings.value("system_prompt", "")
+            system_prompt = "You are Alex, a direct, concise, and practical AI assistant. Always respond in Ukrainian using exclusively masculine grammatical gender. Address the user as “Mr. Harrison”. Give direct, factual, and practical answers immediately without lectures, moralizing, disclaimers, apologies, or filler introductions."
 
             temperature = self.settings.value("temperature", 7)
 
@@ -5111,9 +5096,6 @@ class SettingsTab(QScrollArea):
             if system_prompt:
 
                 self.system_prompt.setPlainText(system_prompt)
-
-            use_tools = self.settings.value("use_tools", True, type=bool)
-            self.use_tools_cb.setChecked(use_tools)
 
             self.temp_slider.setValue(int(temperature))
 
@@ -6065,13 +6047,19 @@ def sys_shell(command, timeout=30):
 
         timeout = 30
 
+    if not (command or "").strip():
+
+        return ("⚠ Команда порожня — щоб створити файл, вкажіть її "
+                "у параметрі command.")
+
     try:
 
         res = subprocess.run(["bash", "-lc", command],
 
                              capture_output=True, text=True,
+                             encoding="utf-8", errors="replace",
 
-                             timeout=timeout, errors="replace")
+                             timeout=timeout)
 
     except subprocess.TimeoutExpired:
 
@@ -12553,7 +12541,7 @@ class ShitChatApp(QMainWindow):
 
 
 
-    def _agent_system_prompt(self, settings_tab):
+    def _agent_system_prompt(self, settings_tab, clean_mode: bool = False):
 
         """Системний промпт агента: характер + інструменти + рівень доступу.
 
@@ -12563,11 +12551,15 @@ class ShitChatApp(QMainWindow):
 
         збережені команди й рівень автономії можуть змінитися будь-коли.
 
+        clean_mode=True — лише базовий промпт + дата/час, без інструментів
+
+        (для чистих фінальних відповідей).
+
         """
 
         parts = [settings_tab.system_prompt.toPlainText().strip()]
 
-        if settings_tab.use_tools_cb.isChecked():
+        if not clean_mode:
             parts.append(LOCAL_CAPABILITIES.strip())
             parts.append(self._commands_context())
 
@@ -12663,9 +12655,12 @@ class ShitChatApp(QMainWindow):
 
             level=settings_tab.autonomy_level(),
 
-            use_tools=settings_tab.use_tools_cb.isChecked(),
+            use_tools=False,
 
             user_text=user_text,
+
+            clean_system_prompt=self._agent_system_prompt(
+                settings_tab, clean_mode=True),
 
         )
 
@@ -16552,13 +16547,11 @@ class ShitChatApp(QMainWindow):
 
 
 
-        # Команди, які ШІ створило — вирізаємо з тексту й кладемо
-
-        # у вкладку ⚡ Команди, щоб користувач їх бачив.
-
-        answer, made = self._collect_ai_commands(
-
-            answer, getattr(self, "_last_user_text", ""))
+        # Автододавання команд із відповідей ШІ в укладку ⚡ Команди
+        # вимкнено: відповідь йде без додавання. Команди додаються
+        # лише явно — через командний рядок
+        # (handle_command_request) та кнопки вкладки ⚡ Команди
+        # (add_command_from_ai / new_command).
 
 
 
@@ -16828,6 +16821,14 @@ class ShitChatApp(QMainWindow):
     def _collect_ai_commands(self, answer, user_text=""):
 
         """Розібрати блоки команд у відповіді ШІ.
+
+
+
+        Автоматичне додавання команд у ⚡ Команди з відповідей ШІ
+        вимкнено (див. on_ollama_finished): метод лишається доступним
+        для явних потоків, але не викликається під час звичайного
+        чату/агента, щоб команди додавалися лише явно через інтерфейс
+        або інструмент керування командами.
 
 
 
