@@ -94,6 +94,7 @@ from PyQt5.QtGui import (
 )
 
 from PyQt5.QtCore import Qt, QSettings
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
 # --- централізоване логування (один файл + stderr для усього застосунку) ---
 from chat_log import setup_logging, get_logger
@@ -17343,85 +17344,44 @@ _WINDOW_TITLE = "⚠ ШІТ ЧАТ v1.0 ⚠"
 
 
 
-# Відкритий файло-дескриптор замку. Тримаємо його до кінця процесу —
+# Для зв'язку між запусками використовуємо локальний сокет Qt.
 
-# інакше flock відпуститься і другий екземпляр пройде.
+# Другий процес надсилає команду SHOW, а перший викликає restore_from_tray().
 
-_SINGLE_LOCK_FD = None
+_SINGLE_SERVER_NAME = "shit-chat-gui-alex"
 
+_single_server = None        # тримаємо сервер, інакше його збере GC
 
+_main_window = None          # головне вікно з'являється трохи пізніше сервера
 
-
-
-def _single_lock_path():
-
-    """Файл замку. Один на кожну копію програми, щоб сусідні
-
-    копії з іншої теки не блокували одна одну."""
-
-    stamp = hashlib.sha1(_APP_DIR.encode("utf-8", "replace")).hexdigest()[:8]
-
-    base = (os.environ.get("XDG_RUNTIME_DIR")
-
-            or os.path.join(os.path.expanduser("~"), ".cache"))
-
-    return os.path.join(base, "shit-chat-gui-%s.lock" % stamp)
+_pending_show = False        # SHOW прийшов, поки вікно ще створювалося
 
 
 
 
 
-def _acquire_single_instance():
-
-    """True — можна запускатись далі. False — копія вже працює.
 
 
 
-    Замок тримає ядро (flock), тож після закриття або kill наступний
 
-    запуск проходить сам, без ручного видалення файлу.
 
-    """
+def _notify_running_instance():
 
-    global _SINGLE_LOCK_FD
+    """True — вже запущений екземпляр отримав команду SHOW."""
 
-    path = _single_lock_path()
+    sock = QLocalSocket()
 
-    try:
+    sock.connectToServer(_SINGLE_SERVER_NAME)
 
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-
-        fd = open(path, "a+")
-
-    except OSError:
-
-        return True          # без файлу замка краще просто відкритись
-
-    try:
-
-        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    except OSError:
-
-        fd.close()           # замок занятий -> інший екземпляр живий
+    if not sock.waitForConnected(1000):
 
         return False
 
-    _SINGLE_LOCK_FD = fd
+    sock.write(b"SHOW\n")
 
-    try:
+    sock.waitForBytesWritten(1000)
 
-        fd.seek(0)
-
-        fd.truncate()
-
-        fd.write("%d\n" % os.getpid())
-
-        fd.flush()
-
-    except OSError:
-
-        pass
+    sock.disconnectFromServer()
 
     return True
 
@@ -17429,29 +17389,71 @@ def _acquire_single_instance():
 
 
 
-def _focus_running_instance():
 
-    """Показати вікно вже запущеної копії (воно могло сховатись у трей)."""
+def _start_single_instance_server():
 
-    if not shutil.which("wmctrl"):
+    """Створити сервер єдиного екземпляра. False — сервер уже є (гонка запусків)."""
 
-        return
+    global _single_server
 
-    for flag in ("-a", "-u"):
+    server = QLocalServer()
 
-        try:
+    if not server.listen(_SINGLE_SERVER_NAME):
 
-            res = subprocess.run(["wmctrl", flag, _WINDOW_TITLE],
+        # сокет міг лишитися після аварійного завершення попереднього процесу
 
-                                 capture_output=True, timeout=4)
+        QLocalServer.removeServer(_SINGLE_SERVER_NAME)
 
-        except (OSError, subprocess.SubprocessError):
+        if not server.listen(_SINGLE_SERVER_NAME):
+
+            return False
+
+    _single_server = server
+
+
+
+    def on_new_connection():
+
+        conn = server.nextPendingConnection()
+
+        if conn is None:
 
             return
 
-        if res.returncode == 0:
 
-            return
+
+        def on_ready_read():
+
+            global _pending_show
+
+            data = bytes(conn.readAll()).decode("utf-8", "replace")
+
+            if any(line.strip() == "SHOW" for line in data.splitlines()):
+
+                if _main_window is not None:
+
+                    _main_window.restore_from_tray()
+
+                else:
+
+                    _pending_show = True
+
+            conn.disconnectFromServer()
+
+
+
+        conn.readyRead.connect(on_ready_read)
+
+
+
+    server.newConnection.connect(on_new_connection)
+
+    return True
+
+
+
+
+
 
 
 
@@ -17461,20 +17463,35 @@ if __name__ == "__main__":
 
     setup_logging()
     log.info("ШІТ ЧАТ запущено")
-    if not _acquire_single_instance():
-
-        _focus_running_instance()
-
-        sys.exit(0)
-
-
 
     app = QApplication(sys.argv)
 
     # іконка програми всюди: панель задач, Alt+Tab, вікно, трей
     app.setWindowIcon(QIcon(os.path.join(_APP_DIR, "shit-chat-icon.png")))
 
+    # Повторний запуск: просимо вже відкритий екземпляр показати вікно
+    # з трею й одразу завершуємо цей процес, не створюючи нове вікно.
+    if _notify_running_instance():
+
+        sys.exit(0)
+
+    if not _start_single_instance_server():
+
+        # інший процес щойно став сервером — попросимо його показати вікно
+        _notify_running_instance()
+
+        sys.exit(0)
+
     window = ShitChatApp()
+
+    _main_window = window
+
+    # якщо SHOW надійшов, поки вікно ще створювалося
+    if _pending_show:
+
+        _pending_show = False
+
+        window.restore_from_tray()
 
     # є трей -> закриття вікна ховає в трей, а не вбиває програму
 
