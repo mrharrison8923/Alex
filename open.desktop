@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ШІТ ЧАТ — Алекс
+Comment=Чат із ШІ та помічник системи
+Exec=/usr/bin/python3 /home/mrharrison/shit-chat-gui/app.py
+Path=/home/mrharrison/shit-chat-gui
+Icon=/home/mrharrison/shit-chat-gui/shit-chat-icon.png
+Terminal=false
+StartupNotify=true
+Categories=Utility;
+Keywords=chat;ai;assistant;шіт;чат;алекс;

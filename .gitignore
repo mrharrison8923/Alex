@@ -1,0 +1,11 @@
+__pycache__/
+voice/whisper/
+voice/whisper_wake/
+voice/models/
+*.bin
+*.pth
+*.ark
+*.npz
+*.backup
+*.orig
+*.broken-fix-backup
