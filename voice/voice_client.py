@@ -13,12 +13,14 @@
 
 import os
 import json
+import time
 import wave
 import struct
 import tempfile
 import subprocess
 
-from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtSignal
+from PyQt5.QtCore import (QObject, QProcess, QProcessEnvironment, QTimer,
+                          pyqtSignal)
 
 from chat_log import get_logger
 
@@ -28,6 +30,25 @@ ENGINE_PY = os.path.join(HERE, "engine.py")
 VENV_PY = os.path.join(APP_DIR, ".venv-voice", "bin", "python")
 
 log = get_logger("shitchat.voice")
+
+# Спільний zero-point із app.py (див. SHITCHAT_START_MS).
+START_MS = int(os.environ.get("SHITCHAT_START_MS")
+               or int(time.time() * 1000))
+
+
+def startup_log(stage, detail=""):
+    log.info("startup %s elapsed_ms=%d %s",
+             stage, int(time.time() * 1000) - START_MS, detail)
+
+
+def greeting_wav_path(voice="oleksa"):
+    """Готовий WAV стартового привітання для обраного голосу.
+
+    Файли лежать поруч із моделлю TTS і генеруються один раз заздалегідь,
+    щоб стартове привітання не вимагало завантаження TTS при запуску.
+    """
+    return os.path.join(HERE, "models", "greeting_%s.wav" % voice)
+
 
 # Частота, яку просить Whisper (sr=16000). Одне й те саме для обох моделей.
 SAMPLE_RATE = 16000
@@ -78,8 +99,12 @@ class MicRecorder(QObject):
 
     MAX_SECONDS = 120.0
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, device=None, pulse_source=None):
         super().__init__(parent)
+        # device — аргумент `arecord -D`; pulse_source — конкретне джерело
+        # PulseAudio/PipeWire (через PULSE_SOURCE). Порожнє = "default".
+        self.device = device or "default"
+        self.pulse_source = pulse_source or None
         self._proc = None
         self._raw = None
         self._wav = None
@@ -112,16 +137,34 @@ class MicRecorder(QObject):
         self._proc.setProcessChannelMode(QProcess.MergedChannels)
         self._proc.readyReadStandardError.connect(self._drain)
         self._proc.finished.connect(self._on_proc_finished)
-        self._proc.start("arecord", [
-            "-q", "-D", "default", "-f", "S16_LE",
+        args = [
+            "-q", "-D", self.device or "default", "-f", "S16_LE",
             "-r", str(SAMPLE_RATE), "-c", "1", "-t", "raw", self._raw,
-        ])
+        ]
+        env = None
+        if self.pulse_source:
+            from PyQt5.QtCore import QProcessEnvironment
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert("PULSE_SOURCE", self.pulse_source)
+        if env is None:
+            self._proc.start("arecord", args)
+        else:
+            self._proc.start("arecord", args, env)
         if not self._proc.waitForStarted(4000):
             err = "мікрофон не відкрився"
             if self._proc.errorString():
                 err = self._proc.errorString()
             log.warning("мікрофон не відкрився: %s", err)
+            custom = self.device != "default" or bool(self.pulse_source)
             self._cleanup()
+            if custom:
+                # Вибраний пристрій зник/зайнятий — тихо повертаємося
+                # до системного за замовчуванням.
+                log.warning("повторюю запис через мікрофон за замовчуванням")
+                self.device = "default"
+                self.pulse_source = None
+                self.start()
+                return
             self.failed.emit(err)
             return
         self._timer.start()
@@ -212,6 +255,21 @@ class MicRecorder(QObject):
         except OSError:
             pass
 
+    def _cleanup(self):
+        """Прибрати процес і тимчасові файли після невдалого старту."""
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.state() != QProcess.NotRunning:
+            try:
+                proc.kill()
+                proc.waitForFinished(1000)
+            except Exception:
+                pass
+        self._timer.stop()
+        self._remove(self._raw)
+        self._remove(self._wav)
+        self._raw = self._wav = None
+        self._elapsed = 0.0
+
 
 def shutil_which(name):
     from shutil import which
@@ -230,7 +288,10 @@ def sys_stderr_write(text):
 class VoiceEngineClient(QObject):
     """Керує процесом voice/engine.py."""
 
-    ready = pyqtSignal()
+    ready = pyqtSignal()               # сумісність: ASR завантажено
+    engine_started = pyqtSignal()      # процес рушія запущено
+    asr_ready = pyqtSignal()
+    tts_ready = pyqtSignal()
     died = pyqtSignal(str)
     note = pyqtSignal(str)             # службові повідомлення рушія
     engine_log = pyqtSignal(str)       # сирий stderr рушія (діагностика)
@@ -251,6 +312,7 @@ class VoiceEngineClient(QObject):
     wake_command = pyqtSignal(str)      # команда після слова-активатора
     wake_failed = pyqtSignal(str)
     wake_timeout = pyqtSignal()         # час на команду після слова вийшов
+    wake_interrupt = pyqtSignal(str)    # голосовий Stop під час мовлення
     beep_played = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -294,10 +356,19 @@ class VoiceEngineClient(QObject):
         self.proc.readyReadStandardError.connect(self._read_stderr)
         self.proc.finished.connect(self._on_finished)
         self.proc.errorOccurred.connect(self._on_error)
+
+        # Дочірній процес має бачити той самий zero-point, що й app.py,
+        # інакше elapsed_ms у логах рушія не порівняти з UI.
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("SHITCHAT_START_MS", str(START_MS))
+        self.proc.setProcessEnvironment(env)
+
         self.proc.start(exe, [ENGINE_PY])
         if not self.proc.waitForStarted(8000):
             self.died.emit(self.proc.errorString() or "рушій не запустився")
             return False
+        startup_log("engine_started")
+        self.engine_started.emit()
         return True
 
     def shutdown(self):
@@ -400,6 +471,8 @@ class VoiceEngineClient(QObject):
                 self.wake_state.emit(state)
             elif event == "wake_command":
                 self.wake_command.emit(msg.get("text", ""))
+            elif event == "wake_interrupt":
+                self.wake_interrupt.emit(msg.get("word") or self._wake_word)
             elif event == "wake_timeout":
                 self.wake_timeout.emit()
             elif event == "beep":
@@ -441,26 +514,45 @@ class VoiceEngineClient(QObject):
     # ------------------------------------------------------------------
     #  Команди високого рівня
     # ------------------------------------------------------------------
-    def warm_up(self, voice="dmytro", asr_device="cpu", compute_type="int8"):
-        """Підняти рухій і завантажити обидві моделі у фоні."""
+    def load_asr(self, asr_device="cpu", compute_type="int8"):
+        """Завантажити Whisper. Успіх -> asr_ready / ready."""
         if not self.start():
             return
         self.send({"cmd": "load_asr", "device": asr_device,
                    "compute_type": compute_type},
                   callback=self._on_asr_loaded)
+
+    def load_tts(self, voice="dmytro"):
+        """Завантажити TTS. Успіх -> tts_ready."""
+        if not self.start():
+            return
         self.send({"cmd": "load_tts", "voice": voice},
                   callback=self._on_tts_loaded)
+
+    def warm_up(self, voice="dmytro", asr_device="cpu", compute_type="int8"):
+        """Сумісність: підняти рухій і завантажити обидві моделі.
+
+        Рушій обробляє команди послідовно, тому тут завантаження не
+        паралельне. Поетапний старт використовує load_asr/load_tts окремо.
+        """
+        self.load_asr(asr_device, compute_type)
+        self.load_tts(voice)
 
     def _on_asr_loaded(self, msg):
         self._asr_loaded = bool(msg.get("ok"))
         if self._asr_loaded:
+            startup_log("asr_ready")
+            self.asr_ready.emit()
             self.ready.emit()
         else:
             self.asr_failed.emit(msg.get("error", "Whisper не завантажився"))
 
     def _on_tts_loaded(self, msg):
         self._tts_loaded = bool(msg.get("ok"))
-        if not self._tts_loaded:
+        if self._tts_loaded:
+            startup_log("tts_ready")
+            self.tts_ready.emit()
+        else:
             self.tts_failed.emit(msg.get("error", "TTS не завантажився"))
 
     def set_voice(self, voice="oleksa"):
@@ -552,8 +644,12 @@ class VoiceEngineClient(QObject):
     # ------------------------------------------------------------------
     #  Режим «завжди слухаю»
     # ------------------------------------------------------------------
-    def start_wake(self, word="алекс", beep=True, timeout=10.0, device=None):
-        """Слухати мікрофон постійно, реагувати лише на слово-активатор."""
+    def start_wake(self, word="алекс", beep=True, timeout=10.0, device=None,
+                   interrupt=True):
+        """Слухати мікрофон постійно, реагувати лише на слово-активатор.
+
+        `interrupt` дозволяє слову-активатору перервати поточне мовлення.
+        """
         if not self.alive:
             self._listening = False
             self.wake_failed.emit("рушій не запущено")
@@ -572,7 +668,7 @@ class VoiceEngineClient(QObject):
 
         self.send({"cmd": "wake_start", "word": self._wake_word,
                    "beep": bool(beep), "timeout": float(timeout),
-                   "device": device},
+                   "device": device, "interrupt": bool(interrupt)},
                   callback=done)
 
     def stop_wake(self):

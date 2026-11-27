@@ -70,6 +70,18 @@ sys.stdout = sys.stderr
 
 log = get_logger("shitchat.engine")
 
+# Єдиний zero-point для всього застосунку: app.py кладе його в оточення,
+# дочірній рушій читає тут. perf_counter у кожному процесі свій, тому
+# для логів беремо саме epoch-мілісекунди.
+START_MS = int(os.environ.get("SHITCHAT_START_MS")
+               or int(time.time() * 1000))
+
+
+def startup_log(stage, detail=""):
+    log.info("startup %s elapsed_ms=%d pid=%d %s",
+             stage, int(time.time() * 1000) - START_MS, os.getpid(), detail)
+
+
 _EMIT_LOCK = threading.Lock()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -140,6 +152,11 @@ class Player:
             return self._active
 
     def play(self, path, quiet=False):
+        # Готовий WAV (наприклад, стартове привітання) не має тексту,
+        # який можна було б відняти від луни. Частини озвучення не
+        # чистять текст — Speaker.say виставляє його перед кожною з них.
+        if not quiet:
+            SPEECH_TEXT["text"] = ""
         import numpy as np
         import soundfile as sf
         data, fs = sf.read(path, dtype="float32")
@@ -224,8 +241,13 @@ PLAYER = Player()
 # ============================================================
 SPEECH_TMP = tempfile.mkdtemp(prefix="alex_say_")
 
-_CHUNK_MAX = 150       # більше — надто довго чекати першого звуку
+_CHUNK_MAX = 150       # решта частин: синтез іде під час відтворення
 _CHUNK_MIN = 40        # менше — надто часті переходи між частинами
+# Першу частину ріжемо коротко: поки вона синтезується, користувач
+# бачить текст у чаті, але не чує жодного звуку. 150 символів = ~9 с
+# тиші на CPU; ~30 символів дає перший звук за ~1–2 с.
+_FIRST_CHUNK = 32
+_FIRST_CHUNK_MIN = 18  # менший залишок знову зробить паузу між частинами
 
 _SENT_SPLIT = re.compile(r"(?<=[.!?…])\s+|[;:]\s+|\s*\n+\s*")
 
@@ -242,6 +264,18 @@ def _hard_split(text, limit):
     if rest:
         out.append(rest)
     return out
+
+
+def _cut_first(text, limit, minimum):
+    """Відрізати короткий початок по межі слова: (початок, залишок)."""
+    if len(text) <= limit:
+        return None
+    cut = text.rfind(" ", 0, limit + 1)
+    if cut < minimum:
+        cut = text.find(" ", minimum, limit + 1)
+    if cut <= 0 or cut >= len(text) or len(text) - cut < minimum:
+        return None
+    return text[:cut].strip(), text[cut:].strip()
 
 
 def split_speech(text):
@@ -261,7 +295,17 @@ def split_speech(text):
                 chunks[-1] = chunks[-1] + " " + piece
             else:
                 chunks.append(piece)
+    if chunks:
+        cut = _cut_first(chunks[0], _FIRST_CHUNK, _FIRST_CHUNK_MIN)
+        if cut:
+            first, rest = cut
+            chunks = [first, rest] + chunks[1:]
     return chunks
+
+
+# Текст, який зараз звучить. Потрібен, щоб відрізнити луну власної
+# відповіді від слова «Алекс», сказаного користувачем поверх неї.
+SPEECH_TEXT = {"text": ""}
 
 
 class Speaker:
@@ -285,6 +329,7 @@ class Speaker:
     def say(self, text, voice=None, speed=1.0):
         """Синтезувати й озвучити текст. Повертає кількість частин."""
         t0 = time.time()
+        SPEECH_TEXT["text"] = text or ""
         chunks = split_speech(text)
         if not chunks or TTS["engine"] is None:
             # нічого озвучувати — але клієнт чекає speech_done,
@@ -304,7 +349,10 @@ class Speaker:
                     if self._cancel.is_set():
                         break
                     out = os.path.join(SPEECH_TMP, "say_%d_%d.wav" % (tag, i))
-                    run_tts(chunk, out, voice, speed)
+                    info = run_tts(chunk, out, voice, speed)
+                    log.debug("TTS: частина %d/%d синтезована %.2f с, "
+                              "симв.=%d", i + 1, len(chunks),
+                              info.get("elapsed", 0.0), len(chunk))
                     ready.put(out)
             except Exception as exc:
                 error.append(exc)
@@ -324,9 +372,14 @@ class Speaker:
                     continue
                 if wav is None:
                     break
+                # кожна частина чує власний текст у SPEECH_TEXT: інакше
+                # Stop поверх другої й наступних частин втрачає луну.
+                SPEECH_TEXT["text"] = text
                 PLAYER.play(wav, quiet=True)
                 if spoken == 0:
                     emit({"event": "speech_start", "chunks": len(chunks)})
+                    log.info("TTS: перший звук за %.2f с (симв.=%d)",
+                             time.time() - t0, len(chunks[0]))
                 spoken += 1
                 # чекаємо кінця звуку, але стежимо за скасуванням
                 while not PLAYER.wait_done(0.1):
@@ -339,6 +392,7 @@ class Speaker:
         finally:
             if self._cancel.is_set():
                 PLAYER.stop()
+            SPEECH_TEXT["text"] = ""
             with self._lock:
                 self._active = False
             # клієнт чекає на speech_done в будь-якому разі — інакше
@@ -390,6 +444,7 @@ WAKE_PROMPT = (
 # Розпізнавання може йти з рушія (кнопка) і з режиму «завжди слухаю»
 # одночасно — модель до одного потоку не терпить.
 ASR_LOCK = threading.Lock()
+WAKE_LOCK = threading.Lock()
 
 
 def _norm_letters(text):
@@ -426,7 +481,12 @@ def load_asr(model_path=None, device="cpu", compute_type="int8"):
     ASR["name"] = os.path.basename(path.rstrip("/"))
     ASR["path"] = path
     note("Whisper готовий за %.1f с" % (time.time() - t0))
+    startup_log("asr_ready", "за %.1f с" % (time.time() - t0))
     _start_wake_asr(device)
+    # TTS потрібен для відповідей, а не для стартового привітання (воно
+    # грається з готового WAV). Вантажимо фоном після ASR, щоб не гальмувати
+    # імпорт Whisper і не блокувати чергу команд.
+    preload_tts()
     return {"name": ASR["name"], "path": path, "device": device,
             "compute_type": compute_type}
 
@@ -481,7 +541,8 @@ def run_asr(wav_path, language="uk", beam_size=5, vad=True, prompt=None,
     model = model or ASR["model"]
     if model is None:
         raise RuntimeError("Whisper не завантажено")
-    with ASR_LOCK:
+    lock = WAKE_LOCK if model is WAKE_ASR.get("model") else ASR_LOCK
+    with lock:
         t0 = time.time()
         segments, info = model.transcribe(
             wav_path,
@@ -549,7 +610,11 @@ def _postprocess_text(text):
 # ============================================================
 #  Озвучення (robinhad/ukrainian-tts, ESPNET VITS)
 # ============================================================
-TTS = {"engine": None, "voice": None, "stress": None, "path": None}
+TTS = {"engine": None, "voice": None, "stress": None, "path": None,
+       "name": None, "ready": False}
+_TTS_LOAD_LOCK = threading.Lock()
+_TTS_LOAD_DONE = threading.Event()
+_TTS_LOAD_ERROR = [None]
 
 VOWELS = "аеєиіїоуюя"
 
@@ -589,29 +654,98 @@ def _ensure_accentor():
 
 
 def load_tts(model_dir=None, voice=DEFAULT_VOICE):
+    """Завантажити (або лише перемкнути голос) Ukrainian TTS.
+
+    Модель може вже бути підвантажена фоном на старті рушія — тоді
+    повторно її не створюємо, це лише дешева зміна голосу.
+    """
     global TTS
-    _ensure_accentor()
-    from ukrainian_tts.tts import TTS as UkrainianTTS, Voices, Stress
-    path = os.path.abspath(model_dir or MODELS_DIR)
-    if not os.path.isfile(os.path.join(path, "model.pth")):
-        raise RuntimeError("модель TTS не знайдено у %s" % path)
+    requested = voice or DEFAULT_VOICE
 
-    # config.yaml посилається на feats_stats.npz за відносним шляхом,
-    # тому ESPNET читає його відносно поточного каталогу — переходимо
-    # у теку моделі й лишаємося там на весь час роботи рушія.
-    t0 = time.time()
-    note("завантажую Ukrainian TTS…")
+    if TTS["ready"]:
+        if requested != TTS["name"]:
+            from ukrainian_tts.tts import Voices
+            TTS["voice"] = getattr(
+                Voices, requested.capitalize(), Voices.Dmytro).value
+            TTS["name"] = requested
+            note("голос TTS змінено на %s" % requested)
+        return {"voice": TTS["voice"], "path": TTS["path"]}
+
+    # Фонове підвантаження й команда load_tts можуть прийти одночасно.
+    # Хто перший узяв lock — той і створює модель; інший чекає результату.
+    if not _TTS_LOAD_LOCK.acquire(blocking=False):
+        _TTS_LOAD_DONE.wait(timeout=30)
+        if TTS["ready"]:
+            return {"voice": TTS["voice"], "path": TTS["path"]}
+        raise RuntimeError(_TTS_LOAD_ERROR[0] or "TTS ще завантажується")
+
     try:
-        os.chdir(path)
-    except OSError as exc:
-        raise RuntimeError("не вдалося перейти у %s: %s" % (path, exc))
+        if TTS["ready"]:
+            return {"voice": TTS["voice"], "path": TTS["path"]}
 
-    TTS["engine"] = UkrainianTTS(cache_folder=path, device="cpu")
-    TTS["voice"] = getattr(Voices, voice.capitalize(), Voices.Dmytro).value
-    TTS["stress"] = Stress.Dictionary.value
-    TTS["path"] = path
-    note("TTS готовий (голос %s) за %.1f с" % (TTS["voice"], time.time() - t0))
-    return {"voice": TTS["voice"], "path": path}
+        _ensure_accentor()
+        from ukrainian_tts.tts import TTS as UkrainianTTS, Voices, Stress
+        path = os.path.abspath(model_dir or MODELS_DIR)
+        if not os.path.isfile(os.path.join(path, "model.pth")):
+            raise RuntimeError("модель TTS не знайдено у %s" % path)
+
+        # config.yaml посилається на feats_stats.npz за відносним шляхом,
+        # тому ESPNET читає його відносно поточного каталогу — переходимо
+        # у теку моделі й лишаємося там на весь час роботи рушія.
+        t0 = time.time()
+        note("завантажую Ukrainian TTS…")
+        try:
+            os.chdir(path)
+        except OSError as exc:
+            raise RuntimeError("не вдалося перейти у %s: %s" % (path, exc))
+
+        engine = UkrainianTTS(cache_folder=path, device="cpu")
+        voice_value = getattr(
+            Voices, requested.capitalize(), Voices.Dmytro).value
+        stress = Stress.Dictionary.value
+        # ready — останнім, щоб основний потік не побачив напівініціалізований
+        # стан під час фонового підвантаження.
+        TTS["engine"] = engine
+        TTS["voice"] = voice_value
+        TTS["stress"] = stress
+        TTS["path"] = path
+        TTS["name"] = requested
+        TTS["ready"] = True
+        note("TTS готовий (голос %s) за %.1f с"
+             % (voice_value, time.time() - t0))
+        startup_log("tts_ready", "за %.1f с" % (time.time() - t0))
+        _TTS_LOAD_ERROR[0] = None
+        return {"voice": voice_value, "path": path}
+    except Exception as exc:
+        _TTS_LOAD_ERROR[0] = str(exc)
+        raise
+    finally:
+        _TTS_LOAD_DONE.set()
+        _TTS_LOAD_LOCK.release()
+
+
+def preload_tts(voice=DEFAULT_VOICE):
+    """Підвантажити TTS у фоні, поки вантажиться Whisper.
+
+    Імпорт ukrainian_tts і створення моделі разом забирають ~6 с.
+    Робимо це окремим daemon-потоком одразу після старту процесу, щоб
+    до моменту готовності wake привітання вже було готове.
+    """
+    if TTS["ready"] or TTS["engine"] is not None:
+        return
+
+    def _run():
+        try:
+            # Стартуємо одразу: імпорт TTS (~5 с) має накластися на
+            # завантаження Whisper, а не йти після нього.
+            load_tts(voice=voice)
+            log.info("TTS підвантажено фоном")
+        except Exception as exc:
+            # Не ламаємо старт: пізніший load_tts() спробує ще раз і
+            # поверне помилку клієнту зі звичайним шляхом.
+            log.warning("фонове підвантаження TTS: %s", exc)
+
+    threading.Thread(target=_run, daemon=True, name="tts-preload").start()
 
 
 def _prepare_text(raw):
@@ -727,6 +861,9 @@ def play_beep(volume=0.4):
 # коротке слово не вмикало Алекса.
 _FUZZY_MIN = 0.8
 _FUZZY_MIN_LEN = 4
+# Поріг для «майже Алекс»: нижчий за _FUZZY_MIN, бо інакше near-miss
+# збігається з самим _same_token — той уже використовує split_wake.
+_NEAR_RATIO_MIN = 0.7
 
 _LATIN = {
     "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e",
@@ -808,6 +945,33 @@ def _same_token(token, wake):
     return lat_token == lat_wake
 
 
+def _near_wake_token(token, wake):
+    """Слово «майже Алекс», яке ще не проходить _same_token/split_wake.
+
+    Поріг нижчий за _FUZZY_MIN, але перша приголосна й довжина мають
+    збігатися — інакше основну Whisper викликав би будь-який шум.
+    """
+    if len(token) < _FUZZY_MIN_LEN or len(wake) < _FUZZY_MIN_LEN:
+        return False
+    if abs(len(token) - len(wake)) > 2:
+        return False
+    lat_token = _latin_form(_fold(token))
+    lat_wake = _latin_form(_fold(wake))
+    if not lat_token.isascii() or not lat_wake.isascii():
+        return False
+    if _first_consonant(lat_token) != _first_consonant(lat_wake):
+        return False
+    ratio = difflib.SequenceMatcher(None, lat_token, lat_wake).ratio()
+    return _NEAR_RATIO_MIN <= ratio < _FUZZY_MIN
+
+
+def _near_wake(text, word):
+    """Чи є в тексті схоже на тригер слово, яке split_wake не знайшов."""
+    wake = _tokens(word)
+    return any(_near_wake_token(token, wake_word)
+               for token in _tokens(text) for wake_word in wake)
+
+
 def split_wake(text, word):
     """Знайти слово-активатор у фразі -> (знайдено, решта фрази)."""
     tokens = _tokens(text)
@@ -820,6 +984,36 @@ def split_wake(text, word):
             rest = " ".join(tokens[:i] + tokens[i + n:])
             return True, rest
     return False, (text or "").strip()
+
+
+def is_wake_only(text, word):
+    """Чи сказано саме слово-активатор, без жодних інших слів."""
+    hit, rest = split_wake(text, word)
+    return bool(hit and not _tokens(rest))
+
+
+def rest_is_echo(rest, echo_text):
+    """Чи все, що оточує тригер, належить до тексту власної відповіді.
+
+    Під час TTS мікрофон чує і динамік, і користувача. Якщо перед
+    «Алекс» розпізнано слова з того, що зараз говорить Алекс, це луна,
+    а не додаткова команда — такий Stop має спрацювати.
+    """
+    tokens = _tokens(rest)
+    if not tokens:
+        return True
+    echo = _tokens(echo_text)
+    used = set()
+    for token in tokens:
+        for idx, word in enumerate(echo):
+            if idx in used:
+                continue
+            if _same_token(token, word) or _fold(token) == _fold(word):
+                used.add(idx)
+                break
+        else:
+            return False
+    return True
 
 
 def _write_wav(path, data):
@@ -863,7 +1057,14 @@ class WakeListener:
     END_SILENCE_WAKE = 12       # ~240 мс — поки шукаємо слово-активатор
     MIN_FRAMES = int(0.3 * SAMPLE_RATE)
     MAX_FRAMES = int(14.0 * SAMPLE_RATE)
+    # Пошук слова-активатора не має чекати 14 с: основна Whisper на такому
+    # шматку йде ~хвилину і блокує worker. Команда після «Алекс» лишається
+    # з попереднім лімітом.
+    MAX_WAKE_FRAMES = int(3.0 * SAMPLE_RATE)
     PRE_ROLL = 8                # блоків перед тригером, щоб не зрізати склад
+    # Stop під час TTS перевіряємо рідше: раз на ~0.8 с замість 0.4 с.
+    INTERRUPT_TICK = 40         # блоків між перевірками
+    INTERRUPT_WINDOW = 48       # ~0.96 с, сусідні вікна трохи перекриваються
 
     def __init__(self):
         self.word = "алекс"
@@ -872,7 +1073,20 @@ class WakeListener:
         self._np = None
         self._stream = None
         self._thread = None
+        # Пошук слова: старі фрагменти можна викидати. Команди після
+        # «Алекс» — окрема черга, щоб не втратити активну команду.
         self._queue = queue.Queue(maxsize=8)
+        self._cmd_queue = queue.Queue()
+        # Stop під час мовлення йде окремим шляхом: він не торкається
+        # основного VAD і шумового підлоги, бо луна з динаміків псувала б
+        # звичайне розпізнавання слова «Алекс».
+        self._interrupt_queue = queue.Queue(maxsize=2)
+        self._interrupt_buf = collections.deque(
+            maxlen=self.INTERRUPT_WINDOW)
+        self._interrupt_tick = 0
+        self._interrupt_emitted = False
+        self._speaking_now = False
+        self._speech_ended_at = 0.0
         self._stop_evt = threading.Event()
         self._lock = threading.RLock()
         self._enabled = False
@@ -886,6 +1100,10 @@ class WakeListener:
         self._armed = False
         self._deadline = 0.0
         self._gen = 0
+        # Слово-активатор може перервати мовлення: слухаємо навіть тоді,
+        # коли зараз говорить Алекс, але реагуємо лише на саме слово.
+        self.interrupt_enabled = False
+        self._during_speech = False
         # Мінімальний рівень сигналу, нижче якого мікрофон считається «тихим»
         # (може означати, що пристрій зайнятий іншою програмою, napр. Discord)
         self._mic_floor = 0.0003
@@ -901,7 +1119,8 @@ class WakeListener:
     def info(self):
         return {"listening": self._enabled, "word": self.word,
                 "beep": self.beep_on, "timeout": self.timeout,
-                "armed": self._armed}
+                "armed": self._armed,
+                "interrupt": self.interrupt_enabled}
 
     def _emit_wake(self, state, gen=None):
         """Подія стану — тільки поки цей сеанс слухача живий.
@@ -921,8 +1140,73 @@ class WakeListener:
                 return
             emit({"event": "wake_command", "text": text})
 
+    def _emit_interrupt(self, gen=None):
+        """Голосовий Stop — окрема подія, бо вона не міняє стан слухача."""
+        with self._lock:
+            if not self._enabled or (gen is not None and gen != self._gen):
+                return
+            emit({"event": "wake_interrupt", "word": self.word})
+
     # -------------------------------------------------- керування -----
-    def start(self, word=None, beep_on=None, timeout=None, device=None):
+    def _shared_input_candidates(self, sd, requested):
+        """Повернути список пристроїв для спроби відкриття.
+
+        Перевага віддається спільним (Pulse/PipeWire) пристроям, щоб
+        мікрофон можна було використовувати разом з іншими програмами
+        (Discord, Telegram тощо) без помилки «зайнятий».
+        """
+        candidates = []
+        seen = set()
+
+        def add(dev):
+            key = dev if dev is not None else "__default__"
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(dev)
+
+        # Спершу те, що просив користувач/конфіг.
+        add(requested)
+
+        # Потім системний default — він часто мапиться на PipeWire/Pulse.
+        add(None)
+
+        try:
+            devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
+        except Exception:
+            return candidates
+
+        # Пріоритет: PipeWire/Pulse hostapi (спільний доступ), потім інші.
+        shared = []
+        others = []
+        for i, dev in enumerate(devices):
+            try:
+                if int(dev.get("max_input_channels", 0)) <= 0:
+                    continue
+                hostapi_idx = int(dev.get("hostapi", 0))
+                hostapi_name = str(
+                    (hostapis[hostapi_idx] or {}).get("name", "")).lower()
+                name = str(dev.get("name", "")).lower()
+                is_shared = any(k in hostapi_name or k in name
+                                for k in ("pulse", "pipewire"))
+                target = shared if is_shared else others
+                target.append(i)
+            except Exception:
+                continue
+
+        for i in shared + others:
+            add(i)
+        return candidates
+
+    def _open_input_stream(self, sd, device):
+        return sd.RawInputStream(
+            samplerate=self.SAMPLE_RATE, blocksize=self.BLOCK,
+            channels=1, dtype="float32", callback=self._callback,
+            device=device)
+
+    def start(self, word=None, beep_on=None, timeout=None, device=None,
+              interrupt=None):
         with self._lock:
             if word is not None:
                 self.word = str(word).strip() or "алекс"
@@ -930,6 +1214,10 @@ class WakeListener:
                 self.beep_on = bool(beep_on)
             if timeout:
                 self.timeout = max(2.0, float(timeout))
+            if interrupt is not None:
+                # Ставимо до early return: повторний start() під час роботи
+                # слухача тепер теж оновлює режим переривання.
+                self.interrupt_enabled = bool(interrupt)
             if self._enabled:
                 return self.info()
             try:
@@ -940,42 +1228,47 @@ class WakeListener:
                     "не вдалося імпортувати sounddevice: %s" % exc)
             self._np = np
             self._reset_vad()
-            # Модель тригера завантажується у фоні після основного Whisper.
-            # Почекаємо коротко, щоб перше спрацювання використовувало швидку
-            # (маленьку) модель, а не fallback на велику Whisper (~3.5 с на фразу).
-            _wake_t0 = time.time()
-            while WAKE_ASR["model"] is None and time.time() - _wake_t0 < 2.5:
-                if not WAKE_ASR["loading"]:
-                    break          # завантаження впало — не чекати далі
-                time.sleep(0.05)
-            if WAKE_ASR["model"] is None:
-                log.warning("модель тригера не готова до старту слухання — "
-                            "перевірка слова йтиме основною моделлю (повільніше)")
-            try:
-                stream = sd.RawInputStream(
-                    samplerate=self.SAMPLE_RATE, blocksize=self.BLOCK,
-                    channels=1, dtype="float32", callback=self._callback,
-                    device=device)
-                stream.start()
-            except Exception as exc:
-                raise RuntimeError("мікрофон зайнятий або недоступний: %s" % exc)
+            # Модель тригера вантажиться у фоні. Не блокуємо старт слухання:
+            # якщо вона ще не готова, wake_asr() тимчасово використає основну
+            # модель, а після завантаження перемкнеться на швидку.
+            if WAKE_ASR["model"] is None and WAKE_ASR["loading"]:
+                log.info("модель тригера ще вантажиться — стартуємо без очікування")
+            errors = []
+            stream = None
+            for candidate in self._shared_input_candidates(sd, device):
+                try:
+                    attempt = self._open_input_stream(sd, candidate)
+                    attempt.start()
+                    stream = attempt
+                    if candidate != device:
+                        log.info("мікрофон: відкрито пристрій %r (запит був %r)",
+                                 candidate, device)
+                    break
+                except Exception as exc:
+                    errors.append("%r: %s" % (candidate, exc))
+                    log.warning("мікрофон %r недоступний: %s", candidate, exc)
+                    try:
+                        attempt.close()
+                    except Exception:
+                        pass
+            if stream is None:
+                detail = "; ".join(errors[-3:]) if errors else "невідома помилка"
+                raise RuntimeError(
+                    "мікрофон зайнятий або недоступний: %s. "
+                    "Перевірте, чи мікрофон не захоплено ексклюзивно іншою "
+                    "програмою, або оберіть інший пристрій у налаштуваннях."
+                    % detail)
             # Калібруємо шумовий підлога на перших 0.5 с, щоб поріг
             # підлаштувався під реальне середовище (в т.ч. коли Discord
             # відкритий і мікрофон працює через нього).
             import time as _time
             _t0 = _time.time()
             _samples = []
+            # Потік відкрито з callback — читаємо рівень з callback/VAD,
+            # тому тут просто даємо трохи часу на збір шуму.
             while _time.time() - _t0 < 0.5:
-                try:
-                    block, _ = stream.read(self.BLOCK)
-                except Exception:
-                    break
-                rms = float(np.sqrt(np.mean(np.square(block)) + 1e-12))
-                _samples.append(rms)
-            if _samples:
-                self._noise = sum(_samples) / len(_samples)
-                # Не даємо шumu пасти ниже мінімального, інакше поріг
-                # буде занадто низьким і кожен шурхіт буде спрацьовувати.
+                _time.sleep(0.05)
+            with self._lock:
                 self._noise = max(self._noise, self._mic_floor)
             log.info("мікрофон відкрито, шумовий підлога: %.4f", self._noise)
             self._stream = stream
@@ -1008,11 +1301,7 @@ class WakeListener:
         if thread is not None and thread.is_alive():
             if thread is not threading.current_thread():
                 thread.join(timeout=3.0)
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+        self._clear_queues()
         if was:
             note("режим «завжди слухаю» вимкнено")
             emit({"event": "wake_state", "state": "off", "word": self.word})
@@ -1025,7 +1314,25 @@ class WakeListener:
         self._in_speech = False
         self._speech_run = 0
         self._silence_run = 0
+        self._during_speech = False
         self._pre.clear()
+
+    def _clear_queues(self):
+        """Очистити черги без блокування."""
+        for q in (self._queue, self._cmd_queue, self._interrupt_queue):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    def _clear_interrupt_queue(self):
+        """Викинути неактуальні перевірки Stop після закінчення TTS."""
+        while True:
+            try:
+                self._interrupt_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def _callback(self, indata, frames, time_info, status):
         """PortAudio знімає блок по 20 мс — тут лише детектор гучності."""
@@ -1036,10 +1343,53 @@ class WakeListener:
         with self._lock:
             if not self._enabled:
                 return
-            if PLAYER.is_active() or SPEAKER.is_active():
-                # Алекс говорить — не слухаємо себе
+            speaking = bool(PLAYER.is_active() or SPEAKER.is_active())
+            if speaking != self._speaking_now:
+                # Межа мовлення: старий VAD і черга Stop більше не актуальні.
+                self._speaking_now = speaking
                 self._reset_vad()
+                self._interrupt_buf.clear()
+                self._interrupt_tick = 0
+                self._interrupt_emitted = False
+                if speaking:
+                    self._speech_ended_at = 0.0
+                else:
+                    # Поки ASR думав, мовлення могло закінчитися:
+                    # не губити вже знайдений Stop протягом кількох секунд.
+                    self._speech_ended_at = time.time()
+                    # Після TTS звичайне «Алекс» працює як раніше.
+                    self._during_speech = False
+                    self._clear_interrupt_queue()
+            if speaking:
+                # Як і раніше: під час TTS основний VAD не слухає динамік.
+                # Інакше луна піднімала б шумовий поріг і «Алекс» після
+                # відповіді перестав би розпізнаватися.
+                self._reset_vad()
+                if not self.interrupt_enabled:
+                    return
+                # Окремий короткий буфер для Stop: не торкаємо _noise/_pre.
+                self._during_speech = True
+                self._interrupt_buf.append(block)
+                self._interrupt_tick += 1
+                if self._interrupt_tick >= self.INTERRUPT_TICK:
+                    self._interrupt_tick = 0
+                    chunk = self._np.concatenate(
+                        list(self._interrupt_buf)).astype("float32")
+                    try:
+                        self._interrupt_queue.put_nowait(chunk)
+                    except queue.Full:
+                        # Не чекаємо рухій із застарілим фрагментом —
+                        # лишаємо найсвіжіше вікно.
+                        try:
+                            self._interrupt_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self._interrupt_queue.put_nowait(chunk)
+                        except queue.Full:
+                            pass
                 return
+            self._during_speech = False
             rms = float(np.sqrt(np.mean(np.square(block)) + 1e-12))
             if not self._in_speech:
                 # шумове підлога: при тиші падаємо швидко, при шумі зростаємо
@@ -1090,37 +1440,156 @@ class WakeListener:
             # паузування не потрібне — кожні 100 мс ожидають тут чистого
             # часу до сигналу.
             need = self.END_SILENCE if self._armed else self.END_SILENCE_WAKE
-            if self._silence_run >= need or self._n >= self.MAX_FRAMES:
+            limit = self.MAX_FRAMES if self._armed else self.MAX_WAKE_FRAMES
+            if self._silence_run >= need or self._n >= limit:
                 self._flush()
 
     def _flush(self):
         blocks, self._buf = self._buf, []
         total = self._n
+        # _reset_vad() скидає цей прапорець — зчитуємо до скиду.
+        during_speech = bool(self._during_speech)
         self._reset_vad()
         if total < self.MIN_FRAMES:
             return                      # шурхіт, не фраза
         log.debug("wake VAD: фраза скінчилася, блоків=%d зразків=%d", len(blocks), total)
         chunk = self._np.concatenate(blocks).astype("float32")
+        # Фрагмент, сказаний після активації, є командою — він не має
+        # загубитися, навіть якщо пошук слова перевантажений.
+        armed = bool(self._armed)
+        if armed:
+            self._cmd_queue.put_nowait((True, chunk, during_speech))
+            return
+        drop = 0
+        while self._queue.full():
+            try:
+                self._queue.get_nowait()   # викидаємо найстаріший пошук слова
+                drop += 1
+            except queue.Empty:
+                break
+        if drop:
+            log.debug("wake: викинуто %d застарілих фрагментів", drop)
         try:
-            self._queue.put_nowait(chunk)
+            self._queue.put_nowait((False, chunk, during_speech))
         except queue.Full:
-            log.warning("wake: черга переповнена, пропускаю")
+            log.debug("wake: фрагмент не додано — черга зайнята")
 
     # -------------------------------------------------- розпізнавання --
     def _worker(self, gen):
         while not self._stop_evt.is_set() and gen == self._gen:
+            # Stop під час TTS: окрема перевірка, вона не торкається
+            # звичайного пошуку слова й не псує шумовий поріг.
             try:
-                chunk = self._queue.get(timeout=0.25)
+                int_chunk = self._interrupt_queue.get_nowait()
             except queue.Empty:
-                self._check_deadline(gen)
+                int_chunk = None
+            if int_chunk is not None:
+                try:
+                    self._handle_interrupt(int_chunk, gen)
+                except Exception as exc:
+                    log.exception("wake interrupt: %s", exc)
                 continue
+
+            item = None
+            # Команди мають пріоритет над пошуком слова.
             try:
-                self._handle(chunk, gen)
+                item = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                pass
+            if item is None:
+                try:
+                    item = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    self._check_deadline(gen)
+                    continue
+            armed, chunk, during_speech = item
+            try:
+                self._handle(chunk, gen, armed=armed,
+                             during_speech=during_speech)
             except Exception as exc:
                 log.exception("wake: %s", exc)
 
-    def _handle(self, chunk, gen=None):
-        armed = self._armed
+    def _wake_text(self, path):
+        """Розпізнати слово-активатор: швидка модель, основна — рідко.
+
+        Мала whisper_wake часто вигадує інше слово замість «Алекс».
+        Основну Whisper викликаємо лише на near-miss: коли швидка почула
+        слово, схоже на ім'я, але split_wake його не прийняв. Звичайний
+        фон і сторонні фрази більше не витрачають хвилину на CPU.
+        """
+        model = wake_asr()
+        t0 = time.time()
+        text = run_asr(path, beam_size=1, prompt=WAKE_PROMPT,
+                       model=model, vad=False).get("text", "")
+        log.debug("wake ASR: швидка %.2f с, текст=%r", time.time() - t0, text)
+        primary = ASR["model"]
+        if (model is not primary and primary is not None
+                and not split_wake(text, self.word)[0]
+                and _near_wake(text, self.word)):
+            t0 = time.time()
+            text = run_asr(path, beam_size=1, prompt=WAKE_PROMPT,
+                           model=primary, vad=False).get("text", "")
+            log.debug("wake ASR: основна %.2f с, текст=%r",
+                      time.time() - t0, text)
+        return text
+
+    def _interrupt_window_open(self):
+        """Чи ще актуальна перевірка Stop (з невеликим хвостом після TTS)."""
+        if not self._enabled:
+            return False
+        if self._during_speech:
+            return True
+        return bool(self._speech_ended_at
+                    and time.time() - self._speech_ended_at < 5.0)
+
+    def _handle_interrupt(self, chunk, gen=None):
+        """Перевірити фрагмент, сказаний поверх мовлення Алекса."""
+        with self._lock:
+            if not self._enabled or (gen is not None and gen != self._gen):
+                return
+            if not self._interrupt_window_open() or self._interrupt_emitted:
+                return
+        path = os.path.join(
+            WAKE_TMP,
+            "wake_int_%d.wav" % (int(time.time() * 1000) % 1000000))
+        try:
+            _write_wav(path, chunk)
+            text = self._wake_text(path)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if not text:
+            return
+        log.info("wake interrupt ASR: текст=%r", text)
+        echo = SPEECH_TEXT.get("text") or ""
+        if not is_wake_only(text, self.word):
+            # Алекс у власній відповіді міг згадати своє ім'я — не стопимося.
+            # Інакше все інше перед тригером має бути луною цієї ж відповіді.
+            if not echo or split_wake(echo, self.word)[0]:
+                return
+            hit, rest = split_wake(text, self.word)
+            if not hit or not rest_is_echo(rest, echo):
+                return
+        with self._lock:
+            # TTS міг закінчитися, поки йшов ASR; хвіст ще діє.
+            if not self._interrupt_window_open() or self._interrupt_emitted:
+                return
+            self._interrupt_emitted = True
+        log.info("wake interrupt: Stop розпізнано")
+        self._emit_interrupt(gen=gen)
+
+    def _handle(self, chunk, gen=None, armed=None, during_speech=False):
+        with self._lock:
+            if not self._enabled or (gen is not None and gen != self._gen):
+                return
+            if armed is None:
+                armed = self._armed
+            elif not armed and self._armed:
+                # Поки фрагмент черговив, слово вже спрацювало —
+                # старий пошук слова більше не потрібен.
+                return
         path = os.path.join(WAKE_TMP,
                             "wake_%d.wav" % (int(time.time() * 1000) % 1000000))
         try:
@@ -1128,17 +1597,15 @@ class WakeListener:
             if armed:
                 # команда — розпізнаємо точно, великою моделлю (VAD залишаємо,
                 # щоб не писати шум у чат)
+                t0 = time.time()
                 text = run_asr(path, beam_size=5,
                                prompt=WAKE_PROMPT).get("text", "")
+                log.debug("wake ASR: команда %.2f с, текст=%r",
+                          time.time() - t0, text)
             else:
-                # перевірка слова: головна модель з beam_size=1 відповідає за
-                # ~0.6–1 с — на стільки раніше лунає сигнал, ніж повний транскрипт.
-                # Мала модель whisper_wake погано розпізнає «Алекс» (вигадує
-                # інші слова), тому тригер перевіряємо головною моделлю.
-                # VAD вимикаємо спеціально: коротке «Алекс» Whisper інакше
-                # відкидає як тишу, і тригер ніколи не спрацьовує.
-                text = run_asr(path, beam_size=1, prompt=WAKE_PROMPT,
-                               model=ASR["model"], vad=False).get("text", "")
+                # Спершу швидка модель; основна — лише на near-miss
+                # (див. _wake_text).
+                text = self._wake_text(path)
         finally:
             try:
                 os.remove(path)
@@ -1151,6 +1618,17 @@ class WakeListener:
             return
 
         log.debug("wake ASR: текст=%r (arme=%s)", text, armed)
+
+        if during_speech and not armed:
+            # Поки Алекс говорить, спрацьовує лише саме слово «Алекс».
+            # Решта фраз (зокрема луна з динаміків) тихо відкидається:
+            # без сигналу, без armed і без очікування команди.
+            if not is_wake_only(text, self.word):
+                log.debug("wake: під час мовлення проігноровано «%s»", text)
+                return
+            log.debug("wake: голосовий Stop під час мовлення")
+            self._emit_interrupt(gen=gen)
+            return
 
         if armed:
             # це вже команда після слова-активатора
@@ -1237,9 +1715,15 @@ def list_input_devices():
 
         return devices
 
+    except ImportError as exc:
+
+        log.debug("sounddevice недоступний у цьому інтерпретаторі: %s", exc)
+
+        return []
+
     except Exception as exc:
 
-        log.warning("не вдалося отримати список пристроїв входу: %s", exc)
+        log.debug("не вдалося отримати список пристроїв входу: %s", exc)
 
         return []
 
@@ -1289,7 +1773,8 @@ def handle(req):
             raise RuntimeError("спершу завантажте Whisper (load_asr)")
         reply(req_id, True, LISTENER.start(
             req.get("word"), req.get("beep", True),
-            req.get("timeout"), req.get("device")))
+            req.get("timeout"), req.get("device"),
+            req.get("interrupt", False)))
 
     elif cmd == "wake_stop":
         reply(req_id, True, LISTENER.stop())
@@ -1363,21 +1848,25 @@ def main():
     # лише в батьківському app.py) — наданиюємо тут, інакше log.debug/info
     # з何も не виводять і ми не побачимо діагностику тригера
     setup_logging("shitchat.engine")
+    startup_log("engine_process_start")
     note("рушій запущено (pid %d)" % os.getpid())
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except ValueError as exc:
-            emit({"id": None, "ok": False, "error": "поганий JSON: %s" % exc})
-            continue
-        try:
-            handle(req)
-        except Exception as exc:
-            log.exception("помилка обробки команди")
-            reply(req.get("id"), False, error=exc)
+    try:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except ValueError as exc:
+                emit({"id": None, "ok": False, "error": "поганий JSON: %s" % exc})
+                continue
+            try:
+                handle(req)
+            except Exception as exc:
+                log.exception("помилка обробки команди")
+                reply(req.get("id"), False, error=exc)
+    except KeyboardInterrupt:
+        note("рушій перервано (KeyboardInterrupt)")
     PLAYER.stop()
     LISTENER.stop()
     _cleanup_tmp()

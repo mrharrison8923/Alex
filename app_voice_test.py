@@ -11025,7 +11025,7 @@ class ShitChatApp(QMainWindow):
 
         # Початкове привітання
 
-        self.conversation_history.append(("Алекс", "Вітаю пане Харісон, очікую на вказівки."))
+        self.conversation_history.append(("Алекс", "Що робити, містере Харісон?"))
 
         chat_layout_inner.addWidget(self.chat_log)
 
@@ -16573,7 +16573,7 @@ class ShitChatApp(QMainWindow):
 
         # Додаємо привітальне повідомлення
 
-        self.conversation_history.append(("Алекс", "Вітаю пане Харісон, очікую на вказівки."))
+        self.conversation_history.append(("Алекс", "Що робити, містере Харісон?"))
 
         # Очищуємо область чату
 
@@ -16581,7 +16581,7 @@ class ShitChatApp(QMainWindow):
 
         # Виводимо привітання у чат
 
-        self.add_message("Алекс", "Вітаю пане Харісон, очікую на вказівки.")
+        self.add_message("Алекс", "Що робити, містере Харісон?")
 
         # Оновлюємо інтерфейс
 

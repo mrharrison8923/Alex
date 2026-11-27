@@ -495,9 +495,9 @@ def run_command(ctx=None, args=None):
     return _ctx_tool("_tool_run_command")(ctx, args)
 
 
-@tool("Відкрити програму на комп'ютері (Steam, Chromium, VLC, LibreOffice...). "
-      "За назвою українською або точною назвою бінарника.",
-      params=(("name", "string", "назва програми", True),),
+@tool("Відкрити програму або відомий веб-застосунок (Steam, Chromium, VLC, "
+      "YouTube Music, YouTube...). За назвою українською або точною назвою.",
+      params=(("name", "string", "назва програми або веб-застосунку", True),),
       risk=RISK_WRITE, thread="gui")
 def open_app(ctx=None, args=None):
     return _ctx_tool("_tool_open_app")(ctx, args)

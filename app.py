@@ -58,7 +58,7 @@ from PyQt5.QtCore import (
 
     QThread, pyqtSignal, QTimer, QRectF, QPointF, QLineF, QMimeData,
 
-    QDate, QEvent, QTime
+    QDate, QEvent, QTime, QUrl
 
 )
 
@@ -82,7 +82,7 @@ from PyQt5.QtWidgets import (
 
     QCalendarWidget, QToolTip, QDateEdit, QTimeEdit, QSystemTrayIcon,
 
-    QFileDialog
+    QFileDialog, QProgressBar
 
 )
 
@@ -99,9 +99,25 @@ from PyQt5.QtCore import Qt, QSettings, QObject
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
 # --- централізоване логування (один файл + stderr для усього застосунку) ---
-from chat_log import setup_logging, get_logger
+from chat_log import setup_logging, get_logger, LOG_FILE
 
 log = get_logger("shitchat.app")
+
+# Єдиний zero-point для всього запуску: від імпорту app.py до першого
+# кадру й подальших етапів ініціалізації. Дочірній рушій читає його з
+# оточення (див. voice_client.py / engine.py), щоб логи були порівнянні.
+START_MS = int(time.time() * 1000)
+os.environ.setdefault("SHITCHAT_START_MS", str(START_MS))
+
+
+def elapsed_ms():
+    """Мілісекунд від початку процесу."""
+    return int(time.time() * 1000) - START_MS
+
+
+def startup_log(stage, detail=""):
+    """Одна точка для таймстемпів старту."""
+    log.info("startup %s elapsed_ms=%d %s", stage, elapsed_ms(), detail)
 
 
 
@@ -341,7 +357,8 @@ if _APP_DIR not in sys.path:
 
 try:
 
-    from voice.voice_client import VoiceEngineClient, MicRecorder, venv_ready
+    from voice.voice_client import (VoiceEngineClient, MicRecorder, venv_ready,
+                                    greeting_wav_path)
 
     VOICE_AVAILABLE = True
 
@@ -367,7 +384,8 @@ except Exception as _voice_exc:      # голос — необов'язкови�
 
 # до запиту в Ollama, ШІ залишалася запасним варіантом, а не головною.
 
-from agent import AgentWorker
+from agent import (AgentWorker, LANGUAGE_RULE, PERSONA_RULE,
+                   english_tool_catalog, build_chat_messages, wants_tools)
 
 import agent_tools as at_tools
 
@@ -412,6 +430,25 @@ def _prune_threads():
     _LIVE_THREADS[:] = [t for t in _LIVE_THREADS if t.isRunning()]
 
 
+class MicScanWorker(QThread):
+    """Фонове опитування sounddevice/pactl — без блокування UI."""
+
+    result = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, force=False, parent=None):
+        super().__init__(parent)
+        self.force = force
+
+    def run(self):
+        try:
+            devices = list_microphones(force=self.force, use_cache=False)
+            self.result.emit(devices)
+        except Exception as exc:
+            log.warning("сканування мікрофонів: %s", exc)
+            self.failed.emit(str(exc))
+
+
 
 
 
@@ -430,6 +467,603 @@ def voice_log(message):
     """Дописати рядок у голосовий лог через централізоване логування."""
 
     log.info("voice: %s", message)
+
+
+
+# ============================================================
+
+#  ВИБІР МІКРОФОНА
+
+# ============================================================
+
+# Пристрій зберігається у QSettings як JSON. Для кожного знаходимо:
+
+#   wake  — індекс/ім'я для sounddevice (режим «завжди слухаю»);
+
+#   alsa  — аргумент `arecord -D` (запис кнопкою 🎤);
+
+#   pulse — ім'я джерела PulseAudio, якщо воно є.
+
+_VOICE_VENV_PYTHON = os.path.join(_APP_DIR, ".venv-voice", "bin", "python")
+
+
+
+# Технічні записи, які не є живими мікрофонами: монітори виводу,
+
+# loopback/dummy/null, ALSA-плагіни на кшталт front:, plughw: тощо.
+
+_MIC_TECHNICAL_WORD_RE = re.compile(
+
+    r"(?i)(?:^|[\s._\-])(?:monitor|loopback|dummy|null|suspended|inactive|"
+
+    r"module-[a-z0-9_-]+)(?:$|[\s._\-])")
+
+
+
+_MIC_TECHNICAL_PREFIX_RE = re.compile(
+
+    r"(?i)^(?:default|sysdefault|plughw|hw|front|rear|center|lfe|side|"
+
+    r"surround\d*|dmix|dsnoop|pulse|null|lavrate|speexrate|rate|upmix|"
+
+    r"vdownmix|plug)(?::|\(|\[|\s|$)")
+
+
+
+_MIC_TECHNICAL_DRIVER_RE = re.compile(r"(?i)dummy|null|loopback|remap")
+
+
+
+def _is_technical_mic(text):
+
+    """Чи схожий рядок на технічний/неактивний запис, а не мікрофон."""
+
+    value = str(text or "").strip()
+
+    if not value:
+
+        return True
+
+    low = value.lower()
+
+    if "monitor" in low:          # і ".monitor", і "Monitor of …"
+
+        return True
+
+    return bool(_MIC_TECHNICAL_WORD_RE.search(low)
+
+                or _MIC_TECHNICAL_PREFIX_RE.match(low))
+
+
+
+def _active_pulse_source(state, driver):
+
+    """Відсіяти SUSPENDED/неактивні та штучні джерела PulseAudio."""
+
+    value = str(state or "").strip().lower()
+
+    if value and value not in ("running", "idle"):
+
+        return False
+
+    return not _MIC_TECHNICAL_DRIVER_RE.search(str(driver or ""))
+
+
+
+def _clean_mic_label(text):
+
+    """Людсько читаєма назва: без `(hw:0,0)` і зайвих пробілів."""
+
+    value = str(text or "").strip()
+
+    value = re.sub(r"\s*\([^)]*\)\s*$", "", value).strip()
+
+    return re.sub(r"\s+", " ", value)
+
+
+
+def _mic_key(text):
+
+    """Ключ для знедублення однойменних записів різних бекендів."""
+
+    value = re.sub(r"\s*\([^)]*\)\s*$", "", str(text or "")).strip().lower()
+
+    value = re.sub(r"[^a-z0-9а-яіїєґ]+", " ", value)
+
+    return re.sub(r"\s+", " ", value).strip()
+
+
+
+def _label_from_source_name(name):
+
+    """Запасна назва з `alsa_input.usb-...` без grep-подібного сміття."""
+
+    value = re.sub(r"^alsa_input\.", "", str(name or ""), flags=re.I)
+
+    return _clean_mic_label(value.replace("_", " ")) or str(name or "")
+
+
+
+_SD_SCAN_CODE = r"""
+
+import json, re
+try:
+    import sounddevice as sd
+except Exception:
+    # Чистий fallback: список мікрофонів буде взято з pactl.
+    print("[]")
+    raise SystemExit(0)
+
+out = []
+
+for dev in sd.query_devices():
+
+    if int(dev.get("max_input_channels", 0)) <= 0:
+
+        continue
+
+    name = str(dev.get("name", ""))
+
+    low = name.lower()
+
+    # Монітори виводу — це не мікрофони, а наш «за замовчуванням»
+
+    # додається окремим пунктом нижче.
+
+    if "monitor" in low or low == "default" or low.startswith("default "):
+
+        continue
+
+    hostapi = ""
+
+    try:
+
+        hostapi = str(sd.query_hostapis(
+            int(dev.get("hostapi", 0))).get("name", ""))
+
+    except Exception:
+
+        pass
+
+    hw = re.search(r"\(hw:(\d+),\s*(\d+)\)", name)
+
+    out.append({
+
+        "id": "sd:%d" % int(dev["index"]),
+
+        "label": "%s (ch %d)" % (name, int(dev["max_input_channels"])),
+
+        "wake": int(dev["index"]),
+
+        "alsa": ("plughw:%s,%s" % (hw.group(1), hw.group(2))
+                 if hw else "default"),
+
+        "pulse": None,
+
+        "name": name,
+
+        "hostapi": hostapi,
+
+    })
+
+print(json.dumps(out, ensure_ascii=False))
+
+"""
+
+
+
+
+
+def _voice_python():
+
+    """Python із sounddevice; None, якщо жоден інтерпретатор його не має."""
+
+    candidates = []
+
+    if (os.path.isfile(_VOICE_VENV_PYTHON)
+            and os.access(_VOICE_VENV_PYTHON, os.X_OK)):
+
+        candidates.append(_VOICE_VENV_PYTHON)
+
+    if sys.executable and sys.executable not in candidates:
+
+        candidates.append(sys.executable)
+
+    # Перевіряємо тихо: stderr у DEVNULL, щоб ModuleNotFoundError не
+    # потрапляв у лог із shitchat.app, коли venv ще не створено.
+    for python in candidates:
+
+        try:
+
+            probe = subprocess.run(
+                [python, "-c", "import sounddevice"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5)
+
+            if probe.returncode == 0:
+
+                return python
+
+        except (OSError, subprocess.SubprocessError):
+
+            continue
+
+    return None
+
+
+
+
+
+def _run_output(args, timeout=8):
+
+    """Безпечно дістати stdout з зовнішньої програми."""
+
+    try:
+
+        proc = subprocess.run(args, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=timeout)
+
+        if proc.returncode == 0:
+
+            return proc.stdout or ""
+
+    except (OSError, subprocess.SubprocessError) as exc:
+
+        log.debug("audio scan: %s: %s", args[:1], exc)
+
+    return ""
+
+
+def _run_ok(args, timeout=5):
+    """True, якщо зовнішня команда завершилася успішно."""
+    try:
+        proc = subprocess.run(args, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("external command: %s: %s", args[:1], exc)
+        return False
+
+
+
+
+def _pactl_sources():
+
+    """Тільки активні, нетехнічні джерела вводу PulseAudio/PipeWire."""
+
+    sources = []
+
+    seen = set()
+
+    def add(name, description, state="", driver=""):
+
+        name = str(name or "").strip()
+
+        if not name or _is_technical_mic(name):
+
+            return
+
+        description = str(description or "").strip()
+
+        if description and _is_technical_mic(description):
+
+            return
+
+        if not _active_pulse_source(state, driver):
+
+            return
+
+        label = _clean_mic_label(description or _label_from_source_name(name))
+
+        key = _mic_key(label) or name.lower()
+
+        if not label or key in seen:
+
+            return
+
+        seen.add(key)
+
+        sources.append({"name": name, "description": label})
+
+    text = _run_output(["pactl", "list", "sources"], timeout=5)
+
+    if text:
+
+        for block in re.split(r"(?m)^Source #\d+.*$", text)[1:]:
+
+            found_name = re.search(r"(?m)^\s*Name:\s*(.+)$", block)
+
+            if not found_name:
+
+                continue
+
+            found_desc = re.search(r"(?m)^\s*Description:\s*(.+)$", block)
+
+            found_state = re.search(r"(?m)^\s*State:\s*(.+)$", block)
+
+            found_driver = re.search(r"(?m)^\s*Driver:\s*(.+)$", block)
+
+            add(found_name.group(1),
+                found_desc.group(1) if found_desc else "",
+                found_state.group(1) if found_state else "",
+                found_driver.group(1) if found_driver else "")
+
+    if not sources:
+
+        # Запасний варіант: short-список теж має стан і драйвер.
+
+        text = _run_output(["pactl", "list", "short", "sources"], timeout=5)
+
+        for line in text.splitlines():
+
+            parts = [part.strip() for part in line.split("\t")]
+
+            if len(parts) < 2:
+
+                continue
+
+            add(parts[1], _label_from_source_name(parts[1]),
+                parts[3] if len(parts) > 3 else "",
+                parts[2] if len(parts) > 2 else "")
+
+    return sources
+
+
+
+
+
+_MIC_CACHE_KEY = "mic_scan_cache"
+_MIC_CACHE_TTL = 300          # секунд; свіжий результат не скануємо знову
+
+
+def load_mic_cache(max_age=None):
+    """Кеш списку мікрофонів із QSettings.
+
+    max_age=None — прийняти навіть застарілий кеш (для першого кадру),
+    інакше — тільки результат не старший за max_age секунд.
+    """
+    try:
+        raw = QSettings("ShitChat", "Voice").value(_MIC_CACHE_KEY, None)
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        if not raw:
+            return None
+        data = json.loads(raw)
+        devices = data.get("devices")
+        ts = float(data.get("ts", 0))
+        if not isinstance(devices, list):
+            return None
+        if max_age is not None and time.time() - ts > max_age:
+            return None
+        return devices
+    except (TypeError, ValueError, AttributeError, OSError) as exc:
+        log.debug("mic cache: %s", exc)
+        return None
+
+
+def save_mic_cache(devices):
+    """Зберегти результат фонового сканування."""
+    try:
+        settings = QSettings("ShitChat", "Voice")
+        settings.setValue(_MIC_CACHE_KEY, json.dumps(
+            {"devices": devices, "ts": time.time()}, ensure_ascii=False))
+        settings.sync()
+    except (TypeError, ValueError, OSError) as exc:
+        log.debug("mic cache: %s", exc)
+
+
+def list_microphones(force=False, use_cache=True):
+    """Список мікрофонів, за можливості з кешу.
+
+    Важке сканування (sounddevice + pactl) ніколи не має виконуватися
+    в UI-потоці: викличники з вікна передають devices або користуються
+    кешем, а свіжий список дістає MicScanWorker у фоні.
+    """
+    if not force and use_cache:
+        cached = load_mic_cache(_MIC_CACHE_TTL)
+        if cached is not None:
+            return cached
+    devices = _scan_microphones()
+    save_mic_cache(devices)
+    return devices
+
+
+def _scan_microphones():
+    """Доступні мікрофони: [{"id", "label", "wake", "alsa", "pulse"}].
+
+    Спочатку опитуємо sounddevice у .venv-voice (отримуємо індекси для
+
+    режиму «завжди слухаю»), потім PulseAudio (отримуємо імена джерел
+
+    для arecord). Джерела, що збігаються, об'єднується в один пункт.
+
+    """
+
+    sd_devices = []
+
+    python = _voice_python()
+
+    if python is not None:
+
+        raw = _run_output([python, "-c", _SD_SCAN_CODE], timeout=10)
+
+        if raw.strip():
+
+            try:
+
+                sd_devices = json.loads(raw.strip().splitlines()[-1])
+
+            except (ValueError, IndexError, TypeError) as exc:
+
+                log.debug("sounddevice scan: %s", exc)
+
+    else:
+
+        log.debug("sounddevice недоступний — мікрофони беремо з pactl")
+
+    # ALSA-плагіни й монітори не є живими мікрофонами.
+
+    sd_devices = [dev for dev in sd_devices
+                  if not _is_technical_mic(dev.get("name"))]
+
+    used = set()
+
+    devices = []
+
+    seen_labels = set()
+
+    def add_device(dev):
+
+        key = _mic_key(dev.get("label") or dev.get("name") or dev.get("id"))
+
+        if not key or key in seen_labels:
+
+            return
+
+        seen_labels.add(key)
+
+        devices.append(dev)
+
+    for src in _pactl_sources():
+
+        match = None
+
+        for dev in sd_devices:
+
+            if dev.get("id") in used:
+
+                continue
+
+            hay = (str(dev.get("name", "")) + " "
+                   + str(dev.get("hostapi", ""))).lower()
+
+            desc = str(src.get("description", "")).lower()
+
+            name = str(src.get("name", "")).lower()
+
+            if ((desc and desc in hay) or (name and name in hay)
+                    or (desc and _mic_key(desc) == _mic_key(
+                        dev.get("name")))):
+
+                match = dev
+
+                break
+
+        if match is not None:
+
+            used.add(match.get("id"))
+
+        hw_alsa = (match or {}).get("alsa") or "default"
+        direct_alsa = hw_alsa != "default"
+
+        add_device({
+
+            "id": "pulse:" + src["name"],
+
+            "label": src.get("description") or src["name"],
+
+            "wake": match.get("wake") if match else None,
+
+            "alsa": hw_alsa if direct_alsa else "pulse",
+
+            "pulse": None if direct_alsa else src["name"],
+
+        })
+
+    for dev in sd_devices:
+
+        if dev.get("id") in used:
+
+            continue
+
+        add_device({
+
+            "id": dev.get("id"),
+
+            "label": _clean_mic_label(dev.get("label") or dev.get("name")),
+
+            "wake": dev.get("wake"),
+
+            "alsa": dev.get("alsa"),
+
+            "pulse": dev.get("pulse"),
+
+        })
+
+    return devices
+
+
+
+
+
+def mic_data(device):
+
+    """Серіалізація вибраного мікрофона для QSettings/combo."""
+
+    if not isinstance(device, dict):
+
+        return None
+
+    return json.dumps(device, ensure_ascii=False, sort_keys=True)
+
+
+
+def preferred_mic_value(settings):
+
+    """Збережена перевага мікрофона (новий ключ + старий для сумісності)."""
+
+    value = settings.value("preferred_mic", None)
+
+    if value is None:
+
+        value = settings.value("wake_mic_device", None)
+
+    return value
+
+
+
+
+
+def resolve_microphone(saved, devices=None):
+    """Знайти збережений мікрофон серед поточних; інакше — default."""
+    if saved is None or saved == "":
+        return None
+    if isinstance(saved, (bytes, bytearray)):
+        try:
+            saved = saved.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(saved, dict):
+        wanted_id = saved.get("id")
+    else:
+        text = str(saved).strip()
+        try:
+            wanted_id = json.loads(text).get("id")
+        except (ValueError, AttributeError):
+            # старий формат: просто числовий індекс sounddevice
+            try:
+                wanted_id = "sd:%d" % int(text)
+            except ValueError:
+                return None
+    if not wanted_id:
+        return None
+    if devices is None:
+        devices = list_microphones()
+    for dev in devices:
+        if dev.get("id") == wanted_id:
+            return dev
+    return None
+
+
+
+def selected_mic_device(value):
+
+    """Поточний вибір у вигляді словника (або None = за замовчуванням)."""
+
+    return resolve_microphone(value)
+
+
 
 def autostart_dir():
 
@@ -600,6 +1234,18 @@ REMINDER_CLEAR_DONE_RE = re.compile(
     r"[^.!?]{0,20}нагадув", re.I
 
 )
+
+# Запит саме на СТВОРЕННЯ нагадування — на відміну від перегляду,
+# скасування або питання про нагадування. Використовується, щоб створити
+# нагадування кодом, не доручаючи це моделі (інакше вона може доповісти
+# «додав», нічого не зробивши).
+_REMINDER_CREATE_RE = re.compile(
+    r"(нагада(?:й|ти|йте|ймо|в|ла|ли|но|є|ємо)|нагадуванн\w*|"
+    r"напомн\w*|remind\w*)", re.I)
+
+_REMINDER_QUESTION_RE = re.compile(
+    r"(?:^|\s)(що|як|чи|де|які|скільки|покажи|показати|список|перелік)\b",
+    re.I)
 
 
 
@@ -855,7 +1501,8 @@ _TIME_HINT_RE = re.compile(
 
 _LEAD_RE = re.compile(
 
-    r"^\s*(створи нагадування|зроби нагадування|нагадай мені|нагадати|нагадай|"
+    r"^\s*(дай мені нагадування|дай нагадування|"
+    r"створи нагадування|зроби нагадування|нагадай мені|нагадати|нагадай|"
 
     r"нагадування|напомни|створи|зроби|додай|постав|будь ласка|"
 
@@ -1487,6 +2134,15 @@ def parse_reminder_text(text):
     text = fix_asr_time_words(text or "")
 
     text = spoken_to_digits(text)
+
+    # Голосове розпізнавання додає шум на початку фрази й перед часом:
+    # «Нодай нагадування. У на 12.20…» має стати «Дай нагадування. на 12.20…».
+    text = re.sub(r"^\s*(?:но)?н?дай\b", "Дай", text, flags=re.I)
+    text = re.sub(r"\b(?:у|в)\s+(?=(?:на|о|к)\s+\d{1,2}[:.]\d{2}\b)",
+                  "", text, flags=re.I)
+    # «у 1147» — те саме, що «у 11:47»
+    text = re.sub(r"\b(о|в|у|на|к)\s+([01]?\d|2[0-3])([0-5]\d)\b",
+                  r"\1 \2:\3", text, flags=re.I)
 
     low = text.lower().replace("ґ", "г")   # «ґодину» -> «годину»
 
@@ -4593,6 +5249,14 @@ class SettingsTab(QScrollArea):
 
         apps_row.addWidget(self.programs_btn)
 
+        # Кнопка поруч із «Файли Алексу» — копіює поточний лог у буфер.
+        self.copy_log_btn = QPushButton("📋 Copy Log")
+        self.copy_log_btn.setToolTip(
+            "Скопіювати файл логу застосунку в буфер обміну")
+        self.copy_log_btn.setFixedHeight(30)
+        self.copy_log_btn.clicked.connect(self.copy_application_log)
+        apps_row.addWidget(self.copy_log_btn)
+
         apps_row.addStretch()
 
         layout.addLayout(apps_row)
@@ -4810,6 +5474,7 @@ class SettingsTab(QScrollArea):
 
         # Вибір пристрою мікрофона — корисно, коли default пристрій
         # зайнятий іншою програмою (наприклад, Discord у голосовому чаті)
+        self.voice_settings = QSettings("ShitChat", "Voice")
         self.mic_device_label = QLabel("Мікрофон (пристрій входу):")
         self.mic_device_label.setStyleSheet("color: #8b0000; font-size: 11px;")
         voice_layout.addWidget(self.mic_device_label)
@@ -4820,26 +5485,16 @@ class SettingsTab(QScrollArea):
                         border: 2px solid #ff0000; border-radius: 4px;
                         padding: 4px; }
         """)
-        self.mic_device_combo.addItem("За замовчуванням", None)
-        try:
-            from voice.engine import list_input_devices
-            for dev in list_input_devices():
-                self.mic_device_combo.addItem(
-                    "%s (ch %d)" % (dev["name"], dev["channels"]),
-                    dev["index"])
-        except Exception as exc:
-            log.warning("не вдалося завантажити пристрої входу: %s", exc)
-        voice_layout.addWidget(self.mic_device_combo)
+        self.mic_device_combo.setToolTip(
+            "Обирає мікрофон для запису 🎤 і для режиму «завжди слухаю».\n"
+            "Монітори виводу (лупи) не показані.")
 
-        # Відновити збережений пристрій
-        saved = getattr(self, "wake_mic_device", None)
-        if saved is not None:
-            try:
-                idx = self.mic_device_combo.findData(int(saved))
-                if idx >= 0:
-                    self.mic_device_combo.setCurrentIndex(idx)
-            except (TypeError, ValueError):
-                pass
+        # Лише кеш: синхронне сканування sounddevice/pactl не має блокувати
+        # перший кадр. Свіжий список прийде з фонового MicScanWorker.
+        self.set_mic_devices(load_mic_cache() or [])
+        self.mic_device_combo.currentIndexChanged.connect(
+            self.save_wake_settings)
+        voice_layout.addWidget(self.mic_device_combo)
 
 
 
@@ -4971,6 +5626,22 @@ class SettingsTab(QScrollArea):
 
         self.load_settings()
 
+    def set_mic_devices(self, devices):
+        """Перемалювати combo за новим (фоновим) списком пристроїв."""
+        self._mic_devices = list(devices or [])
+        combo = self.mic_device_combo
+        preferred = preferred_mic_value(self.voice_settings)
+        saved = resolve_microphone(preferred, self._mic_devices)
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("За замовчуванням (Default)", None)
+        for dev in self._mic_devices:
+            combo.addItem(dev.get("label") or dev["id"], mic_data(dev))
+        idx = combo.findData(mic_data(saved)) if saved is not None else -1
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._mic_fallback = preferred is not None and saved is None
+        combo.blockSignals(False)
+
 
 
     @staticmethod
@@ -5015,10 +5686,17 @@ class SettingsTab(QScrollArea):
 
                                      self.autolisten_box.isChecked())
 
-        # Зберегти вибраний пристрій мікрофона
+        # Зберегти саме перевагу користувача. Під час тимчасового fallback
+        # комбо показує Default, але збережена перевага не стирається.
         if hasattr(self, "mic_device_combo"):
-            dev = self.mic_device_combo.currentData()
-            self.voice_settings.setValue("wake_mic_device", dev)
+            mic_changed = self.sender() is self.mic_device_combo
+            if mic_changed:
+                self._mic_fallback = False
+            if mic_changed or not getattr(self, "_mic_fallback", False):
+                chosen = resolve_microphone(
+                    self.mic_device_combo.currentData(),
+                    getattr(self, "_mic_devices", None))
+                self.voice_settings.setValue("preferred_mic", mic_data(chosen))
 
         # Зберегти вибраний голос озвучення
         if hasattr(self, "voice_combo"):
@@ -5089,6 +5767,33 @@ class SettingsTab(QScrollArea):
                     f'<br><br>{app_dir}</div>')
 
         box.exec_()
+
+
+
+    def copy_application_log(self):
+
+        """Скопіювати сам файл логу (не його вміст) у буфер обміну."""
+
+        if not os.path.isfile(LOG_FILE):
+
+            QMessageBox.warning(
+
+                self, "Copy Log",
+
+                "Файл логу не знайдено:\n%s" % LOG_FILE)
+
+            return
+
+        mime = QMimeData()
+
+        mime.setUrls([QUrl.fromLocalFile(LOG_FILE)])
+
+        QApplication.clipboard().setMimeData(mime)
+
+        self.copy_log_btn.setText("✅ Copied")
+        QTimer.singleShot(
+
+            1500, lambda: self.copy_log_btn.setText("📋 Copy Log"))
 
 
 
@@ -5274,7 +5979,11 @@ class SettingsTab(QScrollArea):
 
             model = self.settings.value("model", "")
 
-            system_prompt = "You are Alex, a direct, concise, and practical AI assistant. Always respond in Ukrainian using exclusively masculine grammatical gender. Address the user as “Mr. Harrison”. Give direct, factual, and practical answers immediately without lectures, moralizing, disclaimers, apologies, or filler introductions."
+            system_prompt = (
+                "You are Alex, a direct, concise, practical assistant. Address "
+                "the user as Mr. Harrison (in Ukrainian: містере Харісон). Answer immediately, without filler, "
+                "lectures, or apologies."
+            )
 
             temperature = self.settings.value("temperature", 7)
 
@@ -5670,7 +6379,7 @@ class RemindersDialog(QDialog):
 
             self.what_edit.clear()
 
-            self.hint.setText("✔ Нагадування додано.")
+            self.hint.setText("Додав.")
 
             self.refresh()
 
@@ -5699,25 +6408,27 @@ class RemindersDialog(QDialog):
 # Без неї модель відповідає «я не можу звернутися до вашої системи».
 
 LOCAL_CAPABILITIES = """
-=== SYSTEM ROLE & TOOLS ===
-You are Alex, the primary assistant in this chat. You interact directly with the user and control the Linux system via your tools.
+=== ROLE AND TOOLS ===
+You are Alex, the main assistant. You control this Linux PC through tools.
 
-CRITICAL RULE ON TOOL USAGE:
-- Call tools ONLY when the user asks about real-time system state (disk, RAM, processes, network, packages, current time), local files, notes/reminders, or explicitly asks to open/run/change something on this PC.
-- For general knowledge, coding advice, explanations, theoretical questions, or creative requests — DO NOT call any tools. Answer directly in Ukrainian text.
-- Never guess system data. If system data is needed, call the appropriate tool first, read its output, and summarize the result in plain Ukrainian without quoting raw technical labels.
+TOOL USE:
+- Call tools only for live system state (disk, RAM, processes, network, packages, time), local files, notes/lists/reminders, or explicit requests to open/run/change something.
+- Answer general questions, coding, explanations, and creative tasks directly - no tools.
+- Never guess live data; call a tool, read its output, summarize briefly.
+- Never claim you lack system access or discuss tools/internal rules.
 
-=== CAPABILITIES ===
-- Read system metrics: disks, memory, processes, network, installed apps/packages.
-- Search and read files, execute terminal commands.
-- Manage notes, task lists, and reminders.
-- Open/close/restart applications, folders, and URLs ("музика" / "ютуб м’юзік" means opening YouTube Music in browser).
-- Run saved commands from the "⚡ Команди" tab.
+CAPABILITIES:
+- Read system metrics; search/read files; run shell commands.
+- Manage notes, task lists, reminders.
+- Open/close/restart apps, folders, URLs.
+- Run saved commands from the Commands tab.
 
-=== RESPONSE RULES ===
-- Give direct, actionable answers (commands, code, steps) right in the chat. Do not save commands unless asked.
-- Never write meta-commentary about your internal rules or why you didn't call a tool.
-- Never claim you lack access to the system — you have access via tools when needed.
+MUSIC: If the user asks to open/turn on/play music or YouTube Music, use open_url.
+- No genre/mood specified (e.g. "ввімкни музику", "відкрій ютуб мюзик", "open youtube music"): open https://music.youtube.com
+- Genre/mood specified (e.g. "ввімкни спокійну музику", "увімкни енергійну музику"): open https://music.youtube.com/search?q=<genre+music query>. Examples: спокійна/релакс/чил/lofi -> "спокійна музика", енергійна/спорт/workout -> "енергійна музика", фокус/для роботи/концентрація -> "музика для концентрації", сон/для сну -> "музика для сну". Pick a fitting Ukrainian search query; do not invent playlists/channels.
+- Never open youtube.com instead of music.youtube.com for music requests. Never describe/fake opening; call the tool. After opening music, reply briefly (e.g. "🎵 YouTube Music відкрито.") with no extra chatter.
+
+REPLY: Direct and actionable in chat. Do not save commands unless asked.
 """
 
 
@@ -6553,6 +7264,90 @@ def _web_app_url(text):
             return url, title
 
     return None
+
+
+
+
+
+_MUSIC_GENRES = (
+
+    (("спокійн", "релакс", "чил", "чіл", "chill", "calm", "relax", "lofi", "лофі"),
+
+     "спокійна музика"),
+
+    (("енергійн", "спорт", "workout", "апбіт", "upbeat", "energetic", "energy"),
+
+     "енергійна музика"),
+
+    (("фокус", "концентрац", "focus", "для роботи", "робот"),
+
+     "музика для концентрації"),
+
+    (("сон", "сну", "засин", "sleep"),
+
+     "музика для сну"),
+
+)
+
+
+
+
+
+def _is_music_request(text):
+
+    compact = re.sub(r"[^a-zа-яіїєґ0-9]+", "", (text or "").lower())
+
+    if not compact:
+
+        return False
+
+    return any(k in compact for k in (
+
+        "музик", "мюз", "music", "youtubemusic",
+
+    ))
+
+
+
+
+
+def _music_request_url(text):
+
+    """URL для музичного запиту: сайт YT Music або пошук за жанром."""
+
+    raw = (text or "").strip().lower()
+
+    if not _is_music_request(raw):
+
+        return None
+
+    from urllib.parse import quote_plus
+
+    for keys, query in _MUSIC_GENRES:
+
+        if any(k in raw for k in keys):
+
+            return "https://music.youtube.com/search?q=" + quote_plus(query)
+
+    return "https://music.youtube.com"
+
+
+
+
+
+def _is_music_url(url):
+
+    try:
+
+        from urllib.parse import urlparse
+
+        host = (urlparse(str(url or "")).hostname or "").lower()
+
+    except Exception:
+
+        host = str(url or "").lower()
+
+    return host == "music.youtube.com" or host.endswith(".music.youtube.com")
 
 
 
@@ -7599,6 +8394,109 @@ def _gdbus(args, timeout=6):
         return None
 
     return res.stdout if res.returncode == 0 else None
+
+
+def _mpris_players():
+    """Активні MPRIS-плеєри (браузери, VLC, mpv тощо)."""
+    names = _gdbus(["--dest", "org.freedesktop.DBus",
+                    "--object-path", "/org/freedesktop/DBus",
+                    "--method", "org.freedesktop.DBus.ListNames"])
+    if not names:
+        return []
+    return [n for n in re.findall(r"'([^']+)'", names)
+            if n.startswith("org.mpris.MediaPlayer2.")]
+
+
+def _mpris_status(name):
+    out = _gdbus(["--dest", name,
+                  "--object-path", "/org/mpris/MediaPlayer2",
+                  "--method", "org.freedesktop.DBus.Properties.Get",
+                  "org.mpris.MediaPlayer2.Player", "PlaybackStatus"])
+    out = out or ""
+    for state in ("Playing", "Paused", "Stopped"):
+        if state in out:
+            return state
+    return ""
+
+
+def _mpris_command(name, command):
+    return _gdbus(["--dest", name,
+                   "--object-path", "/org/mpris/MediaPlayer2",
+                   "--method", "org.mpris.MediaPlayer2.Player." + command]) is not None
+
+
+def _pause_playing_media():
+    """Поставити на паузу відео/музику. Повернути список, хто грав."""
+    paused = []
+    for name in _mpris_players():
+        try:
+            if _mpris_status(name) == "Playing" and _mpris_command(name, "Pause"):
+                paused.append(name)
+        except Exception as exc:
+            log.debug("mpris pause %s: %s", name, exc)
+    return paused
+
+
+def _resume_paused_media(names):
+    """Відновити лише ті плеєри, які досі на паузі."""
+    for name in names or []:
+        try:
+            if _mpris_status(name) == "Paused":
+                _mpris_command(name, "Play")
+        except Exception as exc:
+            log.debug("mpris play %s: %s", name, exc)
+
+
+def _sink_inputs():
+    """Список активних потоків виводу: [{index, volume, app}]."""
+    out = _run_output(["pactl", "list", "sink-inputs"], timeout=5)
+    result = []
+    current = None
+    for line in (out or "").splitlines():
+        match = re.match(r"Sink Input #(\d+)", line.strip())
+        if match:
+            current = {"index": match.group(1), "volume": None, "app": ""}
+            result.append(current)
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if (stripped.startswith("application.name")
+                or stripped.startswith("application.process.binary")):
+            current["app"] += " " + stripped
+        if current["volume"] is None:
+            match = re.search(r"Volume:.*?(\d+)%", stripped)
+            if match:
+                current["volume"] = int(match.group(1))
+    return result
+
+
+def _duck_sink_inputs(percent=20):
+    """Приглушити вже активні потоки (Discord/Telegram/музику тощо).
+
+    Новий потік нагадування створюється вже після приглушення, тому
+    звучить на повну гучність. Повертає мапу index -> попередній обсяг.
+    """
+    saved = {}
+    if not shutil.which("pactl"):
+        return saved
+    for item in _sink_inputs():
+        volume = item.get("volume")
+        index = item.get("index")
+        if not index or volume is None or volume <= percent:
+            continue
+        if _run_ok(["pactl", "set-sink-input-volume", index,
+                    "%d%%" % percent], timeout=3):
+            saved[index] = volume
+    return saved
+
+
+def _restore_sink_inputs(saved):
+    if not shutil.which("pactl"):
+        return
+    for index, volume in (saved or {}).items():
+        _run_ok(["pactl", "set-sink-input-volume", str(index),
+                 "%d%%" % int(volume)], timeout=3)
 
 
 
@@ -10700,13 +11598,13 @@ def commands_catalog_prompt():
         lines.append(f"  - {key} ({spec['label']}) | {fields}")
     lines += [
         "",
-        "ONLY create a macro command when the user EXPLICITLY asks to save/create a macro command (e.g., 'створи команду', 'збережи команду'). NEVER offer or create macros on regular questions or explanations.",
-        "Format when explicitly requested:",
+        "Create a macro only when the user explicitly asks (e.g. 'створи команду'). Never offer macros otherwise.",
+        "Format:",
         "```" + ALEX_CMD_TAG,
-        "name: command name",
-        "open_url: url=[https://example.com/](https://example.com/)",
+        "name: command_name",
+        "open_url: url=https://example.com",
         "```",
-        "Rules: one step per line (`type: key=value | key=value`); quote values with spaces; omit `start` block; confirm creation in one Ukrainian sentence.",
+        "Rules: one step per line (`type: key=value | key=value`); quote values with spaces; omit `start`; confirm in one Ukrainian sentence.",
     ]
     return "\n".join(lines)
 
@@ -10716,7 +11614,7 @@ def saved_commands_prompt(commands):
     lines = [
         "",
         "=== USER SAVED COMMANDS ===",
-        "Always answer the user's question directly first. Mention a saved command only briefly at the end if directly relevant.",
+        "Answer the user's question first; mention a saved command only if directly relevant.",
     ]
     if not commands:
         lines.append("No saved commands yet.")
@@ -10743,6 +11641,114 @@ def saved_commands_prompt(commands):
 
 
 
+class StartupReady(QObject):
+    """Єдиний source of truth для стану готовності застосунку."""
+
+    status_changed = pyqtSignal(str, str)   # (етап, текст статусу)
+    app_ready = pyqtSignal()
+    degraded = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.ui_shown = False
+        self.chat_ready = False
+        self.wake_enabled = False
+        self.wake_ready = False
+        self.tts_ready = False
+        self.voice_enabled = False
+        self.startup_failed = False
+        self.startup_degraded = False
+        self._done = False
+        self._reason = ""
+
+    def update(self, **fields):
+        for name, value in fields.items():
+            if hasattr(self, name):
+                setattr(self, name, bool(value))
+        self.recalculate()
+
+    def status(self, stage, text):
+        self.status_changed.emit(stage, text)
+        startup_log(stage, text)
+
+    def is_pending(self):
+        return not self._done
+
+    def recalculate(self):
+        if self._done:
+            return
+        if self.ui_shown and self.chat_ready:
+            # TTS не блокує чат: він потрібен лише для привітання і
+            # підвантажується паралельно вже після готовності.
+            need_wake = self.wake_ready if self.wake_enabled else True
+            if need_wake:
+                self._done = True
+                self.app_ready.emit()
+
+    def fail(self, reason):
+        """Terminal-стан: анімація більше не чекає."""
+        if self._done:
+            return
+        self._done = True
+        self.startup_degraded = True
+        self._reason = reason
+        self.degraded.emit(reason)
+        startup_log("startup_degraded", reason)
+
+
+class StartupOverlay(QFrame):
+    """Накладка з анімацією, що живе рівно до реальної готовності."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("startupOverlay")
+        self.setStyleSheet("""
+            QFrame#startupOverlay {
+                background: rgba(10, 0, 0, 235);
+                border: 2px solid #ff0000; border-radius: 8px;
+            }
+            QLabel#startupTitle {
+                color: #ff0000; font-family: 'Courier New';
+                font-size: 28px; font-weight: bold; font-style: italic;
+            }
+            QLabel#startupStatus {
+                color: #aa0000; font-family: 'Courier New'; font-size: 13px;
+            }
+            QProgressBar#startupSpin {
+                background: #050000; border: 1px solid #8b0000;
+                border-radius: 6px; height: 8px; text-align: center;
+            }
+            QProgressBar#startupSpin::chunk { background: #ff0000; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.addStretch()
+        title = QLabel("АЛЕКС")
+        title.setObjectName("startupTitle")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+        self.status = QLabel("Запуск…")
+        self.status.setObjectName("startupStatus")
+        self.status.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.status)
+        spin = QProgressBar()
+        spin.setObjectName("startupSpin")
+        spin.setRange(0, 0)          # indeterminate — триває до готовності
+        spin.setTextVisible(False)
+        layout.addWidget(spin)
+        layout.addStretch()
+        self._text = "Запуск…"
+        self._dots = 0
+
+    def set_status(self, text):
+        self._text = text or "Запуск…"
+        self.status.setText(self._text)
+
+    def tick(self):
+        self._dots = (self._dots + 1) % 4
+        self.status.setText(self._text + "." * self._dots)
+
+
 class ShitChatApp(QMainWindow):
 
     def __init__(self):
@@ -10759,7 +11765,37 @@ class ShitChatApp(QMainWindow):
 
         self._busy_more = False
 
+        # Активний запит до ШІ (думає/генерує) і його номер — щоб
+        # застарілі сигнали скасованого worker не міняли нову відповідь.
+        self._generating = False
+
+        self._agent_request_id = 0
+
         self._attached_photo = None
+
+        # Менеджер готовності створюємо до UI, бо showEvent може спрацювати
+        # одразу після show() і має знати поточний стан.
+        self.startup = StartupReady(self)
+        self.startup.status_changed.connect(self._on_startup_status)
+        self.startup.app_ready.connect(self._on_app_ready)
+        self.startup.degraded.connect(self._on_startup_degraded)
+
+        self._startup_in_progress = False
+        self._startup_greeting_done = False
+        self._startup_greeting_pending = False
+        self._post_show_init_done = False
+        self._mic_scan_thread = None
+
+        # Озвучення нагадувань: пауза медіа + тимчасове приглушення
+        # інших потоків (Discord/Telegram/музика), поки говорить Алекс.
+        self._reminder_speech_count = 0
+        self._reminder_duck_saved = {}
+        self._reminder_paused_players = []
+        self._reminder_restore_timer = QTimer(self)
+        self._reminder_restore_timer.setSingleShot(True)
+        self._reminder_restore_timer.timeout.connect(
+            self._restore_reminder_audio)
+
         self.init_ui()
 
         self._init_tray()
@@ -10845,6 +11881,7 @@ class ShitChatApp(QMainWindow):
         central = QWidget()
 
         self.setCentralWidget(central)
+        self.central_widget = central
 
         layout = QVBoxLayout(central)
 
@@ -11066,13 +12103,9 @@ class ShitChatApp(QMainWindow):
 
         """)
 
-        # Ініціалізуємо історію розмови
-
+        # Ініціалізуємо історію розмови. Стартове текстове привітання
+        # більше не додаємо: після готовності Алекс каже його голосом.
         self.conversation_history = []
-
-        # Початкове привітання
-
-        self.conversation_history.append(("Алекс", "Вітаю пане Харісон, очікую на вказівки."))
 
         chat_layout_inner.addWidget(self.chat_log)
 
@@ -11111,7 +12144,30 @@ class ShitChatApp(QMainWindow):
         # Перехоплюємо Ctrl+V, щоб вставляти фото з буфера обміну
         self.input_field.installEventFilter(self)
 
-        input_layout.addWidget(self.input_field)
+        # Поле введення й Stop праворуч — в одному рядку
+        input_row = QHBoxLayout()
+
+        input_row.setContentsMargins(0, 0, 0, 0)
+
+        input_row.setSpacing(6)
+
+        input_row.addWidget(self.input_field, stretch=1)
+
+        self.stop_btn = QPushButton("⏹ Stop")
+
+        self.stop_btn.setObjectName("stopBtn")
+
+        self.stop_btn.setFixedHeight(35)
+
+        self.stop_btn.setToolTip("Зупинити озвучення або генерацію")
+
+        self.stop_btn.setEnabled(False)
+
+        self.stop_btn.clicked.connect(self.stop_active)
+
+        input_row.addWidget(self.stop_btn)
+
+        input_layout.addLayout(input_row)
 
         chat_layout.addWidget(input_box)
 
@@ -11120,6 +12176,8 @@ class ShitChatApp(QMainWindow):
         # --- Голосовий режим: мікрофон, озвучення, зупинка -----------------
 
         self._init_voice_panel(chat_layout)
+
+        self._sync_stop_button()
 
 
 
@@ -11184,6 +12242,172 @@ class ShitChatApp(QMainWindow):
         self.refresh_chat_display()
 
         QTimer.singleShot(400, self.show_overdue_reminders)
+
+        self._init_startup_overlay()
+
+        # Чат готовий одразу після побудови UI — не чекаємо голосових моделей.
+        startup_log("chat_ready")
+        self.startup.update(chat_ready=True)
+
+    # -------------------------------------------------- старт/готовність ----
+
+    def _init_startup_overlay(self):
+        self.startup_overlay = StartupOverlay(self.central_widget)
+        self.startup_overlay.hide()
+        self.startup_overlay.raise_()
+        self._startup_pulse = QTimer(self)
+        self._startup_pulse.setInterval(600)
+        self._startup_pulse.timeout.connect(self.startup_overlay.tick)
+        self._startup_timeout = QTimer(self)
+        self._startup_timeout.setSingleShot(True)
+        self._startup_timeout.timeout.connect(self._on_startup_timeout)
+
+    def _position_overlay(self):
+        overlay = getattr(self, "startup_overlay", None)
+        if overlay is not None and hasattr(self, "tabs"):
+            overlay.setGeometry(self.tabs.geometry())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._post_show_init_done:
+            return
+        self._post_show_init_done = True
+        startup_log("window_shown")
+
+        overlay = self.startup_overlay
+        self._position_overlay()
+        overlay.show()
+        overlay.raise_()
+        self._startup_pulse.start()
+
+        self.startup.status("ui_shown", "Запуск…")
+        self.startup.update(ui_shown=True)
+        QTimer.singleShot(0, self._post_show_init)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_overlay()
+
+    def _on_startup_status(self, stage, text):
+        overlay = getattr(self, "startup_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            overlay.set_status(text)
+
+    def _post_show_init(self):
+        """Усе важке — після першого кадру, у фоні або в рушії."""
+        startup_log("voice_init_scheduled")
+        self._start_mic_scan()
+
+        # Голос не потрібен взагалі (wake вимкнено + озвучення вимкнено) —
+        # рухій не запускаємо. Якщо wake вимкнено, а TTS увімкнено, чат уже
+        # готовий, але модель усе одно треба підвантажити для привітання.
+        if not (self.startup.wake_enabled or self.startup.voice_enabled):
+            startup_log("voice_init_skipped")
+            return
+
+        self._startup_in_progress = True
+        self._startup_timeout.start(25000)
+
+        if not VOICE_AVAILABLE or not venv_ready():
+            reason = ("Голос недоступний: немає .venv-voice"
+                      if VOICE_AVAILABLE
+                      else "Голос недоступний: модуль не імпортувався")
+            if self.startup.wake_enabled or self.startup.voice_enabled:
+                self.startup.status("voice_unavailable", reason)
+                self.startup.fail(reason)
+            return
+
+        self.startup.status("voice_engine_start", "Голосовий рухій…")
+        self._boot_voice_engine()
+
+    def _on_app_ready(self):
+        startup_log("app_ready")
+        self._startup_in_progress = False
+        self._startup_timeout.stop()
+        self._startup_pulse.stop()
+        if hasattr(self, "startup_overlay"):
+            self.startup_overlay.hide()
+
+        # Прапорець «привітати після завантаження TTS» — навіть якщо
+        # готовність досягнута раніше, ніж модель озвучення.
+        self._startup_greeting_wanted = bool(self.voice_enabled)
+        if self._startup_greeting_wanted:
+            self._speak_startup_greeting()
+
+    def _on_startup_degraded(self, reason):
+        self._startup_in_progress = False
+        self._startup_greeting_wanted = False
+        self._startup_timeout.stop()
+        self._startup_pulse.stop()
+        if hasattr(self, "startup_overlay"):
+            self.startup_overlay.hide()
+        if hasattr(self, "voice_status"):
+            self.voice_status.setText(self._voice_status("🔴 %s" % reason))
+
+    def _on_startup_timeout(self):
+        if not self.startup.is_pending():
+            return
+        # Пізніше привітання вже не потрібне — готовність закрито таймаутом.
+        self._startup_greeting_wanted = False
+        if self.startup.wake_enabled and not self.startup.wake_ready:
+            reason = "Мікрофон недоступний — пишіть у чат або натисніть 👂"
+        else:
+            reason = "Запуск перервано — чат працює"
+        self.startup.fail(reason)
+
+    def _start_mic_scan(self, force=False):
+        _prune_threads()
+        worker = getattr(self, "_mic_scan_thread", None)
+        if worker is not None and worker.isRunning():
+            return
+        worker = _track(MicScanWorker(force=force, parent=self))
+        worker.result.connect(self._on_mic_scan_result)
+        worker.failed.connect(self._on_mic_scan_failed)
+        self._mic_scan_thread = worker
+        startup_log("mic_scan_scheduled")
+        worker.start()
+
+    def _on_mic_scan_result(self, devices):
+        startup_log("mic_scan_done", "%d пристроїв" % len(devices or []))
+        self.refresh_mic_devices(devices or [])
+
+    def _on_mic_scan_failed(self, message):
+        log.warning("сканування мікрофонів не вдалося: %s", message)
+
+    def _speak_startup_greeting(self):
+        """Один раз, голосом, без рядка в історії чату."""
+        if (not self.voice_enabled
+                or not getattr(self, "_startup_greeting_wanted", False)
+                or self._startup_greeting_done):
+            return
+        engine = getattr(self, "voice_engine", None)
+        if engine is None or not engine.alive:
+            return
+
+        self._startup_greeting_done = True
+        self._startup_greeting_pending = True
+        self._startup_greeting_wanted = False
+        voice_log("стартове привітання: Готовий до роботи, містере Харісон.")
+
+        # Готовий WAV граємо одразу — без завантаження TTS у черзі рушія.
+        # Якщо файла немає (рідкісний голос/пошкодження), падаємо на speak().
+        wav = greeting_wav_path(self.voice_name)
+        if os.path.isfile(wav):
+            engine.play(wav)
+        else:
+            engine.speak("Готовий до роботи, містере Харісон.",
+                         voice=self.voice_name)
+
+    def _request_tts(self):
+        if (not self.voice_enabled or self.startup.tts_ready
+                or getattr(self, "_tts_requested", False)):
+            return
+        engine = getattr(self, "voice_engine", None)
+        if engine is None or not engine.alive:
+            return
+        self._tts_requested = True
+        self.startup.status("tts_load", "Голосовий рухій…")
+        engine.load_tts(self.voice_name)
 
 
 
@@ -11297,6 +12521,12 @@ class ShitChatApp(QMainWindow):
 
         self._voice_busy = False       # синтез/розпізнавання в процесі
 
+        self._asr_busy = False         # окремо: розпізнавання (не Stop-кнопка)
+
+        self._tts_busy = False         # окремо: синтез/озвучення
+
+        self._voice_stopped = False    # ігноруємо застарілий TTS після Stop
+
         self._voice_playing = False    # триває відтворення озвучки
 
         self._voice_ready = False      # рушій уже завантажив Whisper
@@ -11323,9 +12553,18 @@ class ShitChatApp(QMainWindow):
 
             self.wake_timeout = 10.0
 
-        self.wake_mic_device = self.voice_settings.value(
+        # Перевага зберігається окремо; активний пристрій обчислюємо
+        # за поточним списком: зник — тимчасово default, перевагу не стираємо.
+        self.preferred_mic = preferred_mic_value(self.voice_settings)
 
-            "wake_mic_device", None)
+        if self.voice_settings.value("preferred_mic", None) is None:
+
+            self.voice_settings.setValue("preferred_mic", self.preferred_mic)
+
+        # Кеш може бути застарілим — це лише миттєвий старт, свіжий список
+        # прийде з фонового MicScanWorker. Ніякого синхронного сканування.
+        self.wake_mic_device = resolve_microphone(
+            self.preferred_mic, load_mic_cache() or [])
 
         self.listen_always = str(
 
@@ -11344,6 +12583,11 @@ class ShitChatApp(QMainWindow):
                 "autolisten", "false")).lower() == "true"
 
         self._wake_wanted = self.autolisten
+
+        # Стан менеджера готовності: wake увімкнено = чекаємо слова «Алекс»;
+        # TTS потрібен лише тоді, коли користувач не вимкнув озвучення.
+        self.startup.update(voice_enabled=self.voice_enabled,
+                            wake_enabled=bool(self.autolisten))
 
         self._wake_listening = False   # рушій справді слухає
 
@@ -11462,6 +12706,15 @@ class ShitChatApp(QMainWindow):
 
                 % _VOICE_IMPORT_ERROR)
 
+            # Позначаємо бажання користувача, щоб _post_show_init() показав
+            # degraded, а не хибне «готово» без голосу.
+            settings = QSettings("ShitChat", "Voice")
+            self.startup.update(
+                voice_enabled=str(settings.value(
+                    "tts_enabled", "true")).lower() == "true",
+                wake_enabled=str(settings.value(
+                    "autolisten", "false")).lower() == "true")
+
             return
 
 
@@ -11474,23 +12727,25 @@ class ShitChatApp(QMainWindow):
 
         self.voice_engine.note.connect(self.on_voice_note)
 
+        self.voice_engine.engine_started.connect(self.on_engine_started)
+
+        self.voice_engine.asr_ready.connect(self.on_asr_ready)
+
+        self.voice_engine.tts_ready.connect(self.on_tts_ready)
+
         self.voice_engine.ready.connect(self.on_voice_ready)
 
         self.voice_engine.asr_result.connect(self.on_voice_transcribed)
 
-        self.voice_engine.asr_failed.connect(self.on_voice_error)
+        self.voice_engine.asr_failed.connect(self.on_asr_failed)
 
-        self.voice_engine.asr_busy.connect(
-
-            lambda busy: self._set_voice_busy(busy))
+        self.voice_engine.asr_busy.connect(self._set_asr_busy)
 
         self.voice_engine.tts_result.connect(self.on_voice_speech_ready)
 
-        self.voice_engine.tts_failed.connect(self.on_voice_error)
+        self.voice_engine.tts_failed.connect(self.on_tts_failed)
 
-        self.voice_engine.tts_busy.connect(
-
-            lambda busy: self._set_voice_busy(busy))
+        self.voice_engine.tts_busy.connect(self._set_tts_busy)
 
         self.voice_engine.playing_changed.connect(self.on_playback_changed)
 
@@ -11504,13 +12759,18 @@ class ShitChatApp(QMainWindow):
 
         self.voice_engine.wake_timeout.connect(self.on_wake_timeout)
 
+        self.voice_engine.wake_interrupt.connect(self.on_wake_interrupt)
+
         self.voice_engine.engine_log.connect(self.on_engine_log)
 
 
 
         # --- запис з мікрофона ---
 
-        self.recorder = MicRecorder(self)
+        mic = self.wake_mic_device or {}
+        self.recorder = MicRecorder(
+
+            self, device=mic.get("alsa"), pulse_source=mic.get("pulse"))
 
         self.recorder.started.connect(self.on_recording_started)
 
@@ -11520,78 +12780,104 @@ class ShitChatApp(QMainWindow):
 
         self.recorder.tick.connect(self.on_recording_tick)
 
+        # Синхронізувати вибір вкладки з поточним станом мікрофонів.
 
-
-        if not venv_ready():
-
-            self.mic_btn.setEnabled(False)
-
-            self.wake_btn.setEnabled(False)
-
-            self.voice_status.setText(
-
-                "🎤 немає .venv-voice — встанови голосові залежності")
-
-            return
+        self.refresh_mic_devices(
+            getattr(getattr(self, "settings_tab", None),
+                    "_mic_devices", None))
 
 
 
-        # Піднімати рухій одразу, у фоні — щоб перша фраза не чекала
-
-        # завантаження моделей.
-
+        # Сам рухій і моделі стартують після першого кадру — див.
+        # _post_show_init(). Тут лише готуємо UI.
         self.voice_status.setText("🎤 готую голосовий рухій…")
-
-        QTimer.singleShot(1200, self._boot_voice_engine)
-
         self._update_voice_buttons()
 
 
 
+    def _asr_load_args(self):
+        return dict(asr_device=str(self.voice_settings.value(
+                        "asr_device", "cpu")),
+                    compute_type=str(self.voice_settings.value(
+                        "compute_type", "int8")))
+
     def _boot_voice_engine(self):
+        """Запустити рухій. Моделі підвантажуються етапно.
 
-        """Запустити рухій і підвантажити моделі у фоні."""
-
+        Після першого кадру (_startup_in_progress) порядок такий:
+        ASR -> wake -> TTS. Пізніше, за потреби користувача, — лише те,
+        що справді потрібно.
+        """
         if not hasattr(self, "voice_engine"):
-
             return
 
         if self.voice_engine.alive:
-
             return
 
         self.voice_status.setText("⏳ запускаю голосовий рухій…")
-
-        if self.voice_engine.start():
-
-            self.voice_engine.warm_up(
-
-                voice=self.voice_name,
-
-                asr_device=str(self.voice_settings.value("asr_device", "cpu")),
-
-                compute_type=str(self.voice_settings.value(
-
-                    "compute_type", "int8")))
+        if not self.voice_engine.start():
+            if self.startup.is_pending():
+                self.startup.fail("не вдалося запустити голосовий рухій")
 
         self._update_voice_buttons()
+
+    def on_engine_started(self):
+        """Сигнал від клієнта: процес рушія живий."""
+        startup_log("voice_engine_started")
+
+        # wake=off: готовність чату настала раніше, ніж старт рушія,
+        # тому привітання могло не знайти живий engine. Пробуємо зараз.
+        if getattr(self, "_startup_greeting_wanted", False):
+            self._speak_startup_greeting()
+
+        if self._startup_in_progress:
+            if self.startup.wake_enabled:
+                self.voice_status.setText("⏳ завантажую Whisper…")
+                self.voice_engine.load_asr(**self._asr_load_args())
+            elif self.voice_enabled:
+                # wake вимкнено: привітання вже відправлено з WAV, тепер
+                # фоном готуємо TTS для відповідей і нагадувань.
+                self._request_tts()
+            return
+
+        # Пізніший запуск (користувач натиснув 🎤/👂): підвантажуємо те,
+        # що потрібно саме зараз.
+        if self._wake_wanted and not self._voice_ready:
+            self.voice_engine.load_asr(**self._asr_load_args())
+        if self.voice_enabled:
+            self._request_tts()
+
+    def on_asr_ready(self):
+        startup_log("asr_ready")
+        self._voice_ready = True
+        self._update_voice_buttons()
+        if self._wake_wanted and not self.startup.wake_ready:
+            self.start_wake_listening(quiet=True)
+
+    def on_tts_ready(self):
+        self.startup.update(tts_ready=True)
+        self.voice_status.setText(self._voice_status("🎤 голос готовий"))
+
+    def on_asr_failed(self, message):
+        voice_log("Whisper не завантажився: %s" % message)
+        self.voice_status.setText("🔴 Whisper: %s" % message)
+        if self.startup.is_pending() and self.startup.wake_enabled:
+            self.startup.fail("Whisper недоступний: %s" % message)
+
+    def on_tts_failed(self, message):
+        voice_log("TTS не завантажився: %s" % message)
+        self._tts_requested = False
+        self.voice_status.setText(self._voice_status("🔴 TTS: %s" % message))
+        # TTS не є частиною готовності чату — привітання просто не звучить.
+        self._on_reminder_playback_done()
 
 
 
     # -------------------------------------------------- кнопки ---------
 
     def on_voice_ready(self):
-
-        """Whisper завантажено — тепер можна вмикати «завжди слухаю»."""
-
+        """Сумісність: старий сигнал ready означає завантажений Whisper."""
         self._voice_ready = True
-
-        voice_log("рушій готовий (Whisper завантажено)")
-
-        if self._wake_wanted:
-
-            self.start_wake_listening(quiet=True)
-
         self._update_voice_buttons()
 
 
@@ -11646,6 +12932,10 @@ class ShitChatApp(QMainWindow):
 
         self._boot_voice_engine()
 
+        # Перед записом перевіряємо, чи не повернувся бажаний мікрофон.
+
+        self.refresh_mic_devices()
+
         self.recorder.start()
 
 
@@ -11685,6 +12975,7 @@ class ShitChatApp(QMainWindow):
                     "його через voice/install_voice.sh")
 
             self._wake_wanted = False
+            self.startup.update(wake_enabled=False, wake_ready=False)
 
             self._set_wake_button(False)
 
@@ -11695,6 +12986,9 @@ class ShitChatApp(QMainWindow):
             self.recorder.cancel()            # мікрофон може бути один
 
         self._wake_wanted = True
+
+        # Якщо слух увімкнули під час старту — перераховуємо готовність.
+        self.startup.update(wake_enabled=True)
 
         self._remember_listen(True)
 
@@ -11714,13 +13008,18 @@ class ShitChatApp(QMainWindow):
 
         # якщо рушій не зміг відкрити мікрофон — це має бути видно
 
+        # Перед стартом слухання перевіряємо доступність preferred_mic.
+        self.refresh_mic_devices()
+
         self.voice_engine.start_wake(word=self.wake_word,
 
                                      beep=self.wake_beep,
 
                                      timeout=self.wake_timeout,
 
-                                     device=self.wake_mic_device)
+                                     device=(self.wake_mic_device or {}).get("wake"),
+
+                                     interrupt=True)
 
         if not quiet:
 
@@ -11737,6 +13036,7 @@ class ShitChatApp(QMainWindow):
         """Зняти мікрофон із постійного слухання."""
 
         self._wake_wanted = False
+        self.startup.update(wake_enabled=False, wake_ready=False)
 
         self._wake_state = "off"
 
@@ -11842,6 +13142,90 @@ class ShitChatApp(QMainWindow):
 
 
 
+    def refresh_mic_devices(self, devices=None, force=False, background=True):
+
+        """Оновити список і заново вибрати активний мікрофон.
+
+        Ніколи не блокуємо UI скануванням: якщо devices не передано,
+        беремо кеш і (після показу вікна) плануємо фонове оновлення.
+        Якщо `preferred_mic` знову доступний — повертаємося до нього.
+        Якщо його немає — активним стає default, але збережена перевага
+        лишається недоторканою.
+        """
+
+        if devices is None:
+            devices = load_mic_cache() or []
+            if (background and getattr(self, "_post_show_init_done", False)
+                    and (force or load_mic_cache(_MIC_CACHE_TTL) is None)):
+                self._start_mic_scan(force=force)
+
+        devices = devices or []
+
+        preferred = getattr(self, "preferred_mic", None)
+
+        active = resolve_microphone(preferred, devices)
+
+        previous = getattr(self, "wake_mic_device", None)
+
+        self.wake_mic_device = active
+
+        self._apply_mic_to_recorder()
+
+        tab = getattr(self, "settings_tab", None)
+
+        if tab is not None and hasattr(tab, "mic_device_combo"):
+
+            if (hasattr(tab, "set_mic_devices")
+                    and getattr(tab, "_mic_devices", None) != devices):
+                tab.set_mic_devices(devices)
+
+            tab._mic_devices = devices
+
+            # Комбо показує Default тимчасово — перевагу не стираємо.
+            tab._mic_fallback = preferred is not None and active is None
+
+            combo = tab.mic_device_combo
+
+            idx = combo.findData(mic_data(active))
+
+            if idx < 0:
+
+                idx = 0   # «За замовчуванням (Default)»
+
+            if combo.currentIndex() != idx:
+
+                combo.blockSignals(True)
+
+                combo.setCurrentIndex(idx)
+
+                combo.blockSignals(False)
+
+        if (previous or {}).get("id") != (active or {}).get("id"):
+
+            voice_log("активний мікрофон: %s"
+                      % ((active or {}).get("label") or "за замовчуванням"))
+
+        return devices
+
+
+
+    def _apply_mic_to_recorder(self):
+
+        """Передати вибраний мікрофон у запис кнопкою 🎤."""
+
+        recorder = getattr(self, "recorder", None)
+
+        if recorder is None:
+            return
+
+        mic = self.wake_mic_device or {}
+
+        recorder.device = mic.get("alsa") or "default"
+
+        recorder.pulse_source = mic.get("pulse")
+
+
+
     def wake_settings_changed(self):
 
         """Налаштування «завжди слухаю» змінилися у вкладці ⚙."""
@@ -11858,16 +13242,28 @@ class ShitChatApp(QMainWindow):
 
         if hasattr(tab, "mic_device_combo"):
 
-            self.wake_mic_device = tab.mic_device_combo.currentData()
+            if not getattr(tab, "_mic_fallback", False):
+
+                chosen = resolve_microphone(
+                    tab.mic_device_combo.currentData(),
+                    getattr(tab, "_mic_devices", None))
+
+                self.preferred_mic = mic_data(chosen)
+
+                self.voice_settings.setValue(
+                    "preferred_mic", self.preferred_mic)
+
+            self.refresh_mic_devices(getattr(tab, "_mic_devices", None))
 
         self.voice_settings.setValue("wake_word", self.wake_word)
 
         self.voice_settings.setValue("wake_beep", self.wake_beep)
 
-        # Зберегти вибраний пристрій мікрофона
+        # Дзеркало для старих конфігів: тут зберігаємо активний пристрій,
+        # а не перевагу (вона вже в preferred_mic).
         if hasattr(tab, "mic_device_combo"):
-            dev = tab.mic_device_combo.currentData()
-            self.voice_settings.setValue("wake_mic_device", dev)
+            self.voice_settings.setValue(
+                "wake_mic_device", mic_data(self.wake_mic_device))
 
         # Оновити голос озвучення у головному вікні та у рушії (якщо живий)
         if hasattr(tab, "voice_combo"):
@@ -11886,7 +13282,9 @@ class ShitChatApp(QMainWindow):
 
                                          beep=self.wake_beep,
 
-                                         timeout=self.wake_timeout)
+                                         timeout=self.wake_timeout,
+                                         device=(self.wake_mic_device or {}).get("wake"),
+                                         interrupt=True)
 
             self.voice_status.setText(self.wake_status_text())
 
@@ -11897,6 +13295,7 @@ class ShitChatApp(QMainWindow):
         """Ввімкнути/вимкнути озвучення відповідей."""
 
         self.voice_enabled = not self.voice_enabled
+        self.startup.update(voice_enabled=self.voice_enabled)
 
         self.voice_settings.setValue("tts_enabled", self.voice_enabled)
 
@@ -11926,19 +13325,142 @@ class ShitChatApp(QMainWindow):
 
     def stop_speaking(self):
 
-        """Зупинити поточне озвучення (без кнопки — з виклику ШІ)."""
+        """Зупинити поточне озвучення (кнопка Stop або вимкнення TTS)."""
 
         if not hasattr(self, "voice_engine"):
 
             return
 
-        if self._voice_playing:
+        if self._voice_playing or self._tts_busy:
 
-            self.voice_engine.stop_playback()
+            try:
+
+                self.voice_engine.stop_playback()
+
+                if self._tts_busy:
+
+                    # синтез може йти без відтворення — теж перериваємо
+
+                    self.voice_engine.send({"cmd": "stop"})
+
+            except Exception as exc:
+
+                voice_log("зупинка озвучення: %s" % exc)
 
         self._voice_playing = False
 
+        self._tts_busy = False
+
+        self._voice_busy = bool(getattr(self, "_asr_busy", False))
+
+        self._voice_stopped = True
+
         self._update_voice_buttons()
+
+        self._sync_stop_button()
+
+
+
+    def on_wake_interrupt(self, word=None):
+
+        """Голосовий Stop: перервати звичайне мовлення, але не нагадування."""
+
+        if getattr(self, "_reminder_speech_count", 0) > 0:
+
+            voice_log("голосовий Stop проігноровано: говорить нагадування")
+
+            return
+
+        voice_log("голосовий Stop: %s"
+                  % (word or getattr(self, "wake_word", "алекс")))
+
+        self.stop_speaking()
+
+
+
+    def _active_agent_worker(self):
+
+        """Поточний живий worker агента, якщо він ще працює."""
+
+        worker = getattr(self, "worker", None)
+
+        if worker is not None and worker.isRunning():
+
+            return worker
+
+        return None
+
+
+    def _set_generating(self, active):
+
+        self._generating = bool(active)
+
+        self._sync_stop_button()
+
+
+    def _sync_stop_button(self):
+
+        """Stop увімкнений лише поки йде озвучення або генерація."""
+
+        btn = getattr(self, "stop_btn", None)
+
+        if btn is None:
+
+            return
+
+        voice_active = bool(getattr(self, "_voice_playing", False)
+                            or getattr(self, "_tts_busy", False))
+
+        generating = bool(getattr(self, "_generating", False)
+                          or self._active_agent_worker() is not None)
+
+        btn.setEnabled(voice_active or generating)
+
+        if voice_active:
+
+            btn.setToolTip("Зупинити озвучення")
+
+        elif generating:
+
+            btn.setToolTip("Зупинити генерацію відповіді")
+
+        else:
+
+            btn.setToolTip("Зупинити озвучення або генерацію")
+
+
+    def stop_active(self):
+
+        """Stop: спершу озвучення, інакше — активний запит до ШІ."""
+
+        if (getattr(self, "_voice_playing", False)
+                or getattr(self, "_tts_busy", False)):
+
+            self.stop_speaking()
+
+            if hasattr(self, "voice_status"):
+
+                self.voice_status.setText(
+                    self._voice_status("⏹ озвучення зупинено"))
+
+            return
+
+        worker = self._active_agent_worker()
+
+        if worker is not None:
+
+            # Кооперативне скасування: без terminate() і без блокування UI.
+
+            worker.cancel()
+
+            self._replace_waiting("🛑 Генерацію зупинено.",
+                                  getattr(self, "_waiting_msg_index", None))
+
+            self._set_generating(False)
+
+            return
+
+        self._set_generating(False)
 
 
 
@@ -12045,6 +13567,12 @@ class ShitChatApp(QMainWindow):
                 self._wake_tries = 0       # успіх — лічильник спроб з нуля
 
             self._wake_listening = True
+
+            # Реальне підтвердження готовності — подія від рушія, а не факт
+            # виклику start_wake(): мікрофон міг не відкритися.
+            if state == "listening" and not self.startup.wake_ready:
+                startup_log("wake_listening_confirmed")
+                self.startup.update(wake_ready=True)
 
             self._set_wake_button(True)
 
@@ -12182,7 +13710,28 @@ class ShitChatApp(QMainWindow):
 
         self._set_wake_button(False)
 
+        # Якщо вибраний мікрофон зник/зайнятий — повертаємося до
+        # системного за замовчуванням і пробуємо ще раз без нього.
+        if getattr(self, "wake_mic_device", None) is not None:
+            voice_log("вибраний мікрофон недоступний — "
+                      "перехід на мікрофон за замовчуванням")
+            # Перевага лишається у preferred_mic — якщо пристрій
+            # повернеться, refresh_mic_devices() вибере його знову.
+            self.wake_mic_device = None
+            self._apply_mic_to_recorder()
+            tab = getattr(self, "settings_tab", None)
+            if tab is not None:
+                tab._mic_fallback = True
+            combo = getattr(tab, "mic_device_combo", None)
+            if combo is not None and combo.count():
+                combo.blockSignals(True)
+                combo.setCurrentIndex(0)   # «За замовчуванням»
+                combo.blockSignals(False)
+
         self._wake_tries += 1
+
+        if self.startup.is_pending() and self.startup.wake_enabled:
+            self.startup.status("wake_retry", "Очікую «Алекс»…")
 
         if not self._wake_wanted:
 
@@ -12191,6 +13740,9 @@ class ShitChatApp(QMainWindow):
         if self._wake_tries >= self.WAKE_RETRY_LIMIT:
 
             self._wake_wanted = False
+            self.startup.update(wake_enabled=False, wake_ready=False)
+            if self.startup.is_pending():
+                self.startup.fail("Не вдалося слухати: %s" % message)
 
             self._set_wake_button(False)
 
@@ -12246,6 +13798,12 @@ class ShitChatApp(QMainWindow):
 
             return
 
+        if getattr(self, "_voice_stopped", False):
+
+            # Stop уже натиснуто: старий TTS-результат більше не грає
+
+            return
+
         self.voice_engine.play(wav_path)
 
 
@@ -12256,6 +13814,10 @@ class ShitChatApp(QMainWindow):
 
         if playing:
 
+            if getattr(self, "_startup_greeting_pending", False):
+                self._startup_greeting_pending = False
+                startup_log("ready_greeting_spoken")
+
             self.voice_status.setText(self._voice_status("🔊 озвучую…"))
 
         elif self.voice_enabled:
@@ -12263,6 +13825,11 @@ class ShitChatApp(QMainWindow):
             self.voice_status.setText(self._voice_status("🎤 голос готовий"))
 
         self._update_voice_buttons()
+
+        self._sync_stop_button()
+
+        if not playing:
+            self._on_reminder_playback_done()
 
 
 
@@ -12304,6 +13871,12 @@ class ShitChatApp(QMainWindow):
 
         self.voice_status.setText("🔴 голос: %s" % message)
 
+        self._tts_requested = False
+        self._restore_reminder_audio()
+        self.startup.update(wake_ready=False, tts_ready=False)
+        if self.startup.is_pending():
+            self.startup.fail("Голосовий рушій недоступний: %s" % message)
+
         self._update_voice_buttons()
 
 
@@ -12336,9 +13909,37 @@ class ShitChatApp(QMainWindow):
 
     def _set_voice_busy(self, busy):
 
+        # Для сумісності: загальний прапорець, але Stop дивиться на
+        # окремі стани TTS/ASR (див. нижче).
+
         self._voice_busy = bool(busy)
 
         self._update_voice_buttons()
+
+        self._sync_stop_button()
+
+
+    def _set_asr_busy(self, busy):
+
+        self._asr_busy = bool(busy)
+
+        self._refresh_voice_busy()
+
+
+    def _set_tts_busy(self, busy):
+
+        self._tts_busy = bool(busy)
+
+        self._refresh_voice_busy()
+
+
+    def _refresh_voice_busy(self):
+
+        self._voice_busy = bool(self._asr_busy or self._tts_busy)
+
+        self._update_voice_buttons()
+
+        self._sync_stop_button()
 
 
 
@@ -12369,6 +13970,8 @@ class ShitChatApp(QMainWindow):
                     and self._voice_ready and not busy and not recording)
 
         self.wake_btn.setEnabled(can_wake)
+
+        self._sync_stop_button()
 
 
 
@@ -12518,6 +14121,30 @@ class ShitChatApp(QMainWindow):
 
 
 
+    def _try_reminder_locally(self, text, voice_turn=False):
+
+        """Створити нагадування кодом, якщо фраза — саме запит на це.
+
+        Час і текст рахує `parse_reminder_text`, а не модель. Модель у цьому
+        випадку не викликається взагалі, тому хибного «Додав.» не буває.
+        Усе інше (перегляд, скасування, питання, час без розбору) лишається
+        звичайному агенту.
+        """
+        if not _REMINDER_CREATE_RE.search(text or ""):
+            return False
+        if (REMINDER_LIST_RE.search(text) or REMINDER_CANCEL_RE.search(text)
+                or REMINDER_CLEAR_DONE_RE.search(text)
+                or _REMINDER_QUESTION_RE.search(text)):
+            return False
+        seconds, _ = parse_reminder_text(text)
+        if seconds is None:
+            return False
+        self._rem_waiting = None
+        self.request_reminder(text)
+        if voice_turn and getattr(self, "voice_enabled", False):
+            self.speak_reply("Додав.")
+        return True
+
     def send_message(self, sender="Ви"):
 
         """Відправити повідомлення. Головна — ШІ з інструментами.
@@ -12618,6 +14245,8 @@ class ShitChatApp(QMainWindow):
 
         self._voice_turn = False
 
+        self._suppress_tts_once = False
+
 
 
         settings_tab = self.tabs.widget(1)
@@ -12629,6 +14258,10 @@ class ShitChatApp(QMainWindow):
         if provider == "Ollama":
 
             self._voice_turn = voice_turn
+
+            if self._try_reminder_locally(full_text, voice_turn=voice_turn):
+
+                return
 
             self._run_agent(full_text)
 
@@ -12724,17 +14357,27 @@ class ShitChatApp(QMainWindow):
 
             # Каталог інструментів — і текстовий протокол, і рівень доступу
 
-            parts.append(at_tools.REGISTRY.prompt())
+            parts.append(english_tool_catalog())
 
             parts.append(at_tools.prompt_tail(settings_tab.autonomy_level()))
 
         # Поточна дата: без неї «нагадай завтра» — це згадування без дати
 
-        parts.append("\nCURRENT TIME: %s\n" % datetime.now().strftime(
+        now = datetime.now()
+        weekday = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                   "Saturday", "Sunday")[now.weekday()]
+        parts.append("\nCURRENT TIME: %s, %s\n" % (
 
-            "%A, %d.%m.%Y, %H:%M"))
+            weekday, now.strftime("%d.%m.%Y, %H:%M")))
 
-        return "\n".join(p for p in parts if p and p.strip())
+        # Final rules: language first, then persona. The persona is last so a
+        # small model cannot bury it under the tool catalog above.
+        prompt = "\n".join(p for p in parts if p and p.strip())
+        if LANGUAGE_RULE not in prompt:
+            prompt = (prompt + "\n\n" + LANGUAGE_RULE).strip()
+        if PERSONA_RULE not in prompt:
+            prompt = (prompt + "\n\n" + PERSONA_RULE).strip()
+        return prompt
 
 
 
@@ -12764,37 +14407,41 @@ class ShitChatApp(QMainWindow):
 
 
 
-        messages = [{"role": "system",
+        # Інструменти увімкнені лише на явне прохання. Коли їх не буде,
+        # не надсилаємо моделі каталог на 30 інструментів: на 4b-моделях
+        # він забиває характер Алекс, і відповідь виходить балакучою.
 
-                     "content": self._agent_system_prompt(settings_tab)}]
+        use_tools = wants_tools(user_text)
 
-        # Уся історія, включно з останнім повідомленням: add_message() уже
+        # Історія поточної бесіди йде вся (включно з останнім питанням),
 
-        # додав туди текст користувача. Обрізати хвіст не можна — інакше
+        # але з розумним лімітом: build_chat_messages() зберігає system
 
-        # модель отримує промпт без самого питання і відповідає в порожнечу.
+        # промпт і найсвіжіші репліки, викидаючи службові стани UI й
 
-        #
+        # застарілі повідомлення. Один і той самий шлях для тексту й голосу.
 
-        # Єдиний виняток — репліки Алекс, де він розповідає про власні
+        messages = build_chat_messages(
 
-        # правила («я не викликала інструменти, це суперечить правилам»).
+            self._agent_system_prompt(settings_tab, clean_mode=not use_tools),
 
-        # Такі повідомлення не дають нічого користувачеві й заражають
+            self.conversation_history,
 
-        # розмову: модель бачить їх в історії й продовжує ту ж манеру.
+        )
 
-        for sender, text in self.conversation_history:
+        log.info("запит до ШІ: %d реплік із %d у історії",
 
-            if sender == "Алекс" and at_tools.is_meta_talk(text):
-
-                continue
-
-            role = "assistant" if sender == "Алекс" else "user"
-
-            messages.append({"role": role, "content": text})
+                 len(messages) - 1, len(self.conversation_history))
 
 
+
+        # Новий запит скасовує попередній, щоб Stop і стан «думає»
+        # завжди стосувалися лише останньої роботи.
+        previous = self._active_agent_worker()
+
+        if previous is not None and hasattr(previous, "cancel"):
+
+            previous.cancel()
 
         self.add_message("Алекс", "🤔 Думаю...")
 
@@ -12803,6 +14450,10 @@ class ShitChatApp(QMainWindow):
         self._waiting_msg_index = waiting_index
 
         self._agent_tool_log = []
+
+        self._agent_request_id += 1
+
+        request_id = self._agent_request_id
 
 
 
@@ -12814,7 +14465,7 @@ class ShitChatApp(QMainWindow):
 
             level=settings_tab.autonomy_level(),
 
-            use_tools=False,
+            use_tools=use_tools,
 
             user_text=user_text,
 
@@ -12825,7 +14476,9 @@ class ShitChatApp(QMainWindow):
 
         worker.progress.connect(
 
-            lambda note, idx=waiting_index: self._on_agent_progress(note, idx))
+            lambda note, idx=waiting_index, rid=request_id:
+                self._on_agent_progress(note, idx)
+                if rid == self._agent_request_id else None)
 
         # інструменти, що торкаються стану застосунку, ідуть у головний
 
@@ -12837,13 +14490,25 @@ class ShitChatApp(QMainWindow):
 
         worker.finished.connect(
 
-            lambda answer, idx=waiting_index: self.on_ollama_finished(answer, idx))
+            lambda answer, idx=waiting_index, rid=request_id:
+                self.on_ollama_finished(answer, idx)
+                if rid == self._agent_request_id else None)
 
         worker.error.connect(
 
-            lambda err, idx=waiting_index: self.on_ollama_error(err, idx))
+            lambda err, idx=waiting_index, rid=request_id:
+                self.on_ollama_error(err, idx)
+                if rid == self._agent_request_id else None)
+
+        worker.cancelled.connect(
+
+            lambda idx=waiting_index, rid=request_id:
+                self.on_agent_cancelled(idx)
+                if rid == self._agent_request_id else None)
 
         self.worker = _track(worker)
+
+        self._set_generating(True)
 
         self.worker.start()
 
@@ -13257,9 +14922,9 @@ class ShitChatApp(QMainWindow):
 
         self.schedule_reminder(due, message)
 
-        when = datetime.fromtimestamp(due).strftime("%d.%m.%Y %H:%M")
-
-        return f"Нагадування «{message}» на {when}."
+        # Точний маркер успіху: агент замінить будь-яку відповідь моделі
+        # на саме «Додав.», навіть якщо модель спробує додати дату й ім'я.
+        return "Додав."
 
 
 
@@ -13373,6 +15038,30 @@ class ShitChatApp(QMainWindow):
 
             return "Помилка: не задано назву програми."
 
+        music_url = _music_request_url(name)
+
+        web = _web_app_url(name)
+
+        if music_url or web:
+
+            url = music_url or web[0]
+
+            title = "YouTube Music" if _is_music_url(url) else web[1]
+
+            try:
+
+                webbrowser.open(url)
+
+            except Exception as exc:
+
+                return f"Не вдалося відкрити {title}: {exc}"
+
+            if _is_music_url(url):
+
+                self._suppress_tts_once = True
+
+            return f"Відкрито {title}: {url}"
+
         found = find_program(name)
 
         if found is None:
@@ -13438,6 +15127,10 @@ class ShitChatApp(QMainWindow):
         except Exception as exc:
 
             return f"Не вдалося відкрити посилання: {exc}"
+
+        if _is_music_url(url):
+
+            self._suppress_tts_once = True
 
         return f"Відкрито в браузері: {url}"
 
@@ -16106,9 +17799,9 @@ class ShitChatApp(QMainWindow):
 
 
 
-        when = datetime.fromtimestamp(due).strftime("%H:%M:%S")
-
-        text = f"⏰ Запам'ятав. Нагадаю о {when} — {message}"
+        # Коротке підтвердження без дати й тексту: саме таку відповідь
+        # користувач хоче чути й бачити після створення нагадування.
+        text = "Додав."
 
         if waiting_index is not None and waiting_index < len(self.conversation_history):
 
@@ -16488,35 +18181,59 @@ class ShitChatApp(QMainWindow):
 
 
 
+    def _announce_reminder(self, text):
+        """Озвучити нагадування в ту ж мить, коли прийшло сповіщення."""
+        if not text or not getattr(self, "voice_enabled", False):
+            return
+        engine = getattr(self, "voice_engine", None)
+        if engine is None or not engine.alive:
+            return
+
+        # Раніше тут було очікування до 10 секунд, поки звільниться TTS
+        # або завантажиться модель, — сповіщення вже на екрані, а голос
+        # запізнювався. Тепер перериваємо поточне мовлення й говоримо одразу.
+        engine.stop_playback()
+
+        if self._reminder_speech_count == 0:
+            self._reminder_paused_players = _pause_playing_media()
+            self._reminder_duck_saved = _duck_sink_inputs()
+            # Страховка, якщо рушій не надішле playback_done.
+            self._reminder_restore_timer.start(20000)
+
+        self._reminder_speech_count += 1
+        voice_log("озвучую нагадування: %s" % text)
+        engine.speak(text, voice=self.voice_name)
+
+    def _restore_reminder_audio(self):
+        """Повернути гучність і відновити поставлені на паузу плеєри."""
+        self._reminder_speech_count = 0
+        self._reminder_restore_timer.stop()
+
+        saved, self._reminder_duck_saved = self._reminder_duck_saved, {}
+        players, self._reminder_paused_players = self._reminder_paused_players, []
+        _restore_sink_inputs(saved)
+        _resume_paused_media(players)
+        if players or saved:
+            voice_log("гучність і медіа повернуто після нагадування")
+
+    def _on_reminder_playback_done(self):
+        if self._reminder_speech_count <= 0:
+            return
+        self._reminder_speech_count -= 1
+        if self._reminder_speech_count == 0:
+            self._restore_reminder_audio()
+
     def fire_reminder(self, reminder):
 
-        """Показати нагадування"""
+        """Озвучити нагадування, не пишучи в чат і не відкриваючи вікно."""
 
         message = reminder.get("message", "")
 
-        try:
+        # Не просто оголошуємо текст, а нагадуємо саме те, про що просив
+        # користувач: «Пане Харісон ви просили нагадати "…"».
+        spoken = f'Пане Харісон ви просили нагадати "{message}"'
 
-            subprocess.Popen(["notify-send", "⏰ Нагадування", message])
-
-        except Exception:
-
-            pass
-
-        QApplication.beep()
-
-        self.add_message("Алекс", f"⏰ НАГАДАВАННЯ: {message}")
-
-        try:
-
-            self.showNormal()
-
-            self.raise_()
-
-            self.activateWindow()
-
-        except Exception:
-
-            pass
+        self._announce_reminder(spoken)
 
 
 
@@ -16682,6 +18399,10 @@ class ShitChatApp(QMainWindow):
 
         self.add_message("Алекс", "\n".join(lines))
 
+        self._announce_reminder(
+            "Поки мене не було, мали спрацювати нагадування: "
+            + ". ".join(r["message"] for r in missed))
+
         try:
 
             subprocess.Popen(["notify-send", "⏰ Прострочені нагадування",
@@ -16699,6 +18420,8 @@ class ShitChatApp(QMainWindow):
     def on_ollama_finished(self, answer, waiting_index=None):
 
         """Обробка успішної відповіді від Ollama"""
+
+        self._set_generating(False)
 
         if waiting_index is None:
 
@@ -16744,13 +18467,35 @@ class ShitChatApp(QMainWindow):
 
         """
 
-        # Зупиняємо поточний worker thread
+        # Зупиняємо поточний worker: спершу м'яко, потім — якщо ще живий
 
-        if hasattr(self, "worker") and self.worker is not None:
+        worker = getattr(self, "worker", None)
 
-            self.worker.terminate()
+        if worker is not None:
 
-            self.worker.wait()
+            if worker.isRunning() and hasattr(worker, "cancel"):
+
+                worker.cancel()
+
+                worker.wait(1000)
+
+            if worker.isRunning():
+
+                worker.terminate()
+
+                worker.wait(1000)
+
+        self._agent_request_id += 1
+
+        self._set_generating(False)
+
+        # Старі покажчики не повинні випадково перезаписати вже нову
+
+        # бесіду, якщо скасований worker ще встигне подати сигнал.
+
+        self._waiting_msg_index = None
+
+        self._agent_tool_log = []
 
         
 
@@ -16760,7 +18505,7 @@ class ShitChatApp(QMainWindow):
 
         # Додаємо привітальне повідомлення
 
-        self.conversation_history.append(("Алекс", "Вітаю пане Харісон, очікую на вказівки."))
+        self.conversation_history.append(("Алекс", "Що робити, містере Харісон?"))
 
         # Очищуємо область чату
 
@@ -16768,7 +18513,7 @@ class ShitChatApp(QMainWindow):
 
         # Виводимо привітання у чат
 
-        self.add_message("Алекс", "Вітаю пане Харісон, очікую на вказівки.")
+        self.add_message("Алекс", "Що робити, містере Харісон?")
 
         # Оновлюємо інтерфейс
 
@@ -17148,6 +18893,12 @@ class ShitChatApp(QMainWindow):
 
         try:
 
+            if getattr(self, "_suppress_tts_once", False):
+
+                self._suppress_tts_once = False
+
+                return
+
             if not getattr(self, "voice_enabled", False):
 
                 return
@@ -17182,6 +18933,8 @@ class ShitChatApp(QMainWindow):
                 return
 
             voice_log("озвучую (%d симв.)" % len(text))
+
+            self._voice_stopped = False
 
             engine.speak(text, voice=self.voice_name)
 
@@ -17229,9 +18982,25 @@ class ShitChatApp(QMainWindow):
 
 
 
+    def on_agent_cancelled(self, waiting_index=None):
+
+        """Запит скасовано Stop — прибираємо стан «думає»."""
+
+        self._set_generating(False)
+
+        if waiting_index is None:
+
+            waiting_index = getattr(self, "_waiting_msg_index", None)
+
+        self._replace_waiting("🛑 Генерацію зупинено.", waiting_index)
+
+
+
     def on_ollama_error(self, error, waiting_index=None):
 
         """Обробка помилки від Ollama"""
+
+        self._set_generating(False)
 
         if waiting_index is None:
 
@@ -17271,33 +19040,29 @@ class ReminderWorker(QThread):
 
     SYSTEM_PROMPT = (
 
-        "Ти — модуль нагадувань. Перетвори запит користувача на JSON.\n"
+        "You are a reminder parser. Convert the user's request to JSON only.\n"
 
-        "Відповідай ТІЛЬКИ JSON, без markdown і без пояснень.\n\n"
+        "Output raw JSON, no markdown, no explanation. Keys stay English.\n\n"
 
-        'Формат: {"is_reminder": true, "seconds": <число>, "message": "<короткий текст>"}\n\n'
+        'Format: {"is_reminder": true, "seconds": <int>, "message": "<short text>"}\n\n'
 
-        "- seconds — скільки СЕКУНД від зараз пройде до нагадування.\n"
+        "- seconds: seconds from now until the reminder.\n"
 
-        "- message — ЩО нагадати, без згадки про час.\n"
+        "- message: what to remind, without time references; write it in Ukrainian.\n"
 
-        '  Приклад: "нагадай завтра вранці вийти на пробіжку" -> '
+        '  Example: "нагадай завтра вранці вийти на пробіжку" -> '
 
         'message = "вийти на пробіжку"\n\n'
 
-        "Орієнтири:\n"
+        "Rules: 'сьогодні' = today; 'завтра' = +1 day; 'через N днів' = +N days; "
 
-        '- "сьогодні" — сьогодні, "завтра" — через 1 день, "через N днів" — через N днів\n'
+        "'вранці' = 09:00, 'вдень' = 13:00, 'ввечері' = 19:00, 'вночі' = 23:00; "
 
-        '- "вранці" = 09:00, "вдень" = 13:00, "ввечері" = 19:00, "вночі" = 23:00\n'
+        "'о HH:MM' = today, or tomorrow if already past.\n\n"
 
-        '- "о ЧЧ:ХХ" — точна година цього дня (якщо час минув — наступного дня)\n\n'
+        'If it is not a reminder request -> {"is_reminder": false}\n\n'
 
-        "Якщо це НЕ прохання створити нагадування -> "
-
-        '{"is_reminder": false}\n\n'
-
-        "Зараз: {now}"
+        "Current time: {now}"
 
     )
 
@@ -17411,35 +19176,31 @@ class ListCommandWorker(QThread):
 
     SYSTEM_PROMPT = (
 
-        "Ти — модуль списків завдань. Розбери запит користувача.\n"
+        "You parse task-list requests. Output raw JSON only, no markdown or explanation.\n"
 
-        "Відповідай ТІЛЬКИ JSON, без markdown і без пояснень.\n\n"
+        "Keys stay English; all user-facing names and tasks must be in Ukrainian.\n\n"
 
-        'Формат: {"lists": [{"name": "<назва>", "tasks": ["<завдання>"]}], '
+        'Format: {"lists": [{"name": "<name>", "tasks": ["<task>"]}], '
 
-        '"open": "<назва>", "pin": true}\n\n'
+        '"open": "<name>", "pin": true}\n\n'
 
-        "- name — коротка назва списку БЕЗ слова 'список'.\n"
+        "- name: short list name without the word 'list'.\n"
 
-        '  Приклад: "Додай список завдань крафти" -> name = "крафти"\n'
+        '  Example: "додай список крафти" -> name = "крафти"\n'
 
-        "- tasks — окремі завдання цього списку, кожне окремим елементом.\n"
+        "- tasks: individual items, one array element each.\n"
 
-        '  Приклад: "а в нього додай меч, кірка, верстак" -> '
+        '  Example: "додай меч, кірка, верстак" -> '
 
         'tasks = ["меч", "кірка", "верстак"]\n'
 
-        "- open — назва списку, який треба відкрити у вікні "
+        "- open: list to open, or empty string if not asked.\n"
 
-        '(порожній рядок "", якщо не просили відкрити/показати).\n'
+        "- pin: true if asked to keep the window on top.\n\n"
 
-        "- pin — true, якщо просили закріпити вікно поверх інших вікон.\n\n"
+        'If no lists/tasks -> {"lists": [], "open": "", "pin": false}\n\n'
 
-        "Якщо в запиті немає списків/завдань -> "
-
-        '{"lists": [], "open": "", "pin": false}\n\n'
-
-        "Зараз: {now}"
+        "Current time: {now}"
 
     )
 
@@ -17655,13 +19416,14 @@ def _start_single_instance_server():
 if __name__ == "__main__":
 
     setup_logging()
-    log.info("ШІТ ЧАТ запущено")
+    startup_log("process_start", "ШІТ ЧАТ запущено")
 
     # Нативні файлові діалоги не піддаються QSS, тому використовуємо
     # Qt-діалог, який фарбується в біло-чорну тему, як і інші попапи.
     QApplication.setAttribute(Qt.AA_DontUseNativeDialogs, True)
 
     app = QApplication(sys.argv)
+    startup_log("QApplication_created")
 
     # Чорно-червона тема для всіх вікон і спливаючих повідомлень;
 
@@ -17690,6 +19452,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     window = ShitChatApp()
+    startup_log("window_created")
 
     _main_window = window
 
